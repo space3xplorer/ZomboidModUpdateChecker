@@ -118,19 +118,19 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /noconfig /optim
 ## Verification (`v1.0.0.0` Prebuilt Release)
 
 ```text
-b5f7b642166a7c19ee70a384bd464f204e299e421baebb6d2644b3d3e0a54289  Zomboid Mod Update Checker.exe
+b5f7b642166a7c19ee70a384bd464f204e299e421baebb6d2644b3d3e0a54289  Zomboid.Mod.Update.Checker.exe
 ```
 
 Verify a downloaded release binary:
 
 ```bat
-certutil -hashfile "Zomboid Mod Update Checker.exe" SHA256
+certutil -hashfile "Zomboid.Mod.Update.Checker.exe" SHA256
 ```
 
 or in PowerShell:
 
 ```powershell
-Get-FileHash ".\Zomboid Mod Update Checker.exe" -Algorithm SHA256
+Get-FileHash ".\Zomboid.Mod.Update.Checker.exe" -Algorithm SHA256
 ```
 
 > *Note: This checksum verifies the `v1.0.0.0` prebuilt release `.exe` only. Compiling `ZomboidModUpdateChecker.cs` yourself with `.NET Framework` `csc.exe` embeds a fresh timestamp and module ID (MVID), so your local hash will not match.*
@@ -146,6 +146,7 @@ Get-FileHash ".\Zomboid Mod Update Checker.exe" -Algorithm SHA256
 - All session history, cached titles/changelogs, and theme state reset when the app exits.
 
 ---
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
