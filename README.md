@@ -1,6 +1,8 @@
 # Zomboid Mod Update Checker
 
-A lightweight, single-file Windows system tray utility for monitoring **Project Zomboid (Build 42)** Steam Workshop mods.
+A lightweight, single-file Windows system tray utility for monitoring **Project Zomboid** Steam Workshop mods (built for **Build 42**; works with **Build 41** too).
+
+**[Download Latest Release](https://github.com/space3xplorer/ZomboidModUpdateChecker/releases/latest)**
 
 Built in plain C# 5 / `.NET Framework 4.8` WinForms with zero external dependencies, no installer, no config files, and no disk writes. Everything stays in memory and disappears when you close it.
 
@@ -10,15 +12,15 @@ Built in plain C# 5 / `.NET Framework 4.8` WinForms with zero external dependenc
 
 ## Features
 
-- **Real-time update & install watcher** — Watches Steam's `appworkshop_108600.acf` via `FileSystemWatcher` (500 ms debounce) and pops up tray notifications when mods install or update.
+- **Live update notifications** — Watches Steam in the background and pops up a Windows notification whenever a mod installs or updates.
 - **Three-tab Mod Explorer:**
-  - **Update History** — Updates and installs caught during the current session (newest batch first, alphabetical within each batch). Shows warning toasts and `[ALERT: ...]` lines when a mod shifts from `[LUA]` to `[JAVA]` or `[CHECK: ...]`, when Java/loader entries in `mod.info` change, or when a newly installed mod has flagged files.
-  - **Recent on Disk (Offline)** — Default tab on launch. Lists installed mods sorted by the author's last `timeupdated` timestamp from `appworkshop_108600.acf` (no Steam connection required; uses Steam titles once fetched, otherwise local `mod.info` names or `Workshop #<id>`).
-  - **Pending (Steam)** — Compares local timestamps against Steam's latest Workshop metadata and separates pending updates from removed, hidden, or unavailable items.
-- **Build 42 metadata & file inspection (also works with Build 41)** — Parses `42.x.y` / `42.x` / `42` / `common` / root `mod.info` files (prioritizing `42*` and merging Java/loader keys across versions; also reads Build 41 root `mod.info`, though `41\` subfolders aren't parsed), groups multi-submod packs, scans loose files outside sub-mod folders (reported as `(Workshop root / outside sub-mods)` in packs), and runs lightweight static checks for Java loaders and unexpected binaries/scripts.
-- **Inline links, Changelog viewer & right-click menu** — Click any blue Workshop ID to open it in Steam, `[Show Changelog]` to open a dedicated changelog window (up to the 10 latest entries in UTC, with **Mod Page (Steam)**, **Mod Page (Browser)**, **Full Changelog**, **Copy Notes**, and **Close** buttons), or `[Open Local Folder]` to jump straight to it in Explorer. Right-click any entry for browser links, **Copy Workshop ID**, **Copy Selected**, and **Copy to Clipboard**.
-- **Fast filtering, copying & theming** — Debounced text search (150 ms), `Java / CHECK only` toggle, and Dark/Light Mode (starts in Dark Mode with native Windows dark title bar and scrollbar styling). **Copy to Clipboard** copies the currently filtered view and automatically strips inline `[Show Changelog]` / `[Open Local Folder]` link text.
-- **Single-instance tray app** — Launching it a second time brings the existing window to the foreground instead of spawning a duplicate process.
+  - **Update History** — Everything installed or updated since you opened the app, newest first. Warns you if a mod switches from Lua to Java, changes its loader settings, or ships with files worth checking.
+  - **Recent on Disk (Offline)** — Opens by default. Shows when each installed mod was last updated by its author using local Steam data (works offline).
+  - **Pending (Steam)** — Checks if Steam has newer versions waiting, and lists mods that were removed or hidden from the Workshop.
+- **Build 42 & Build 41 mod checks** — Groups multi-mod packs, tags `[LUA]` vs. `[JAVA]` mods, and flags unexpected scripts or executables (including loose files sitting outside sub-mod folders). *(Reads Build 41 root `mod.info` too, though `41\` subfolders aren't parsed.)*
+- **Quick links & changelog viewer** — Click a blue Workshop ID to open it in Steam, `[Show Changelog]` to read the latest 10 patch notes, or `[Open Local Folder]` to jump straight there in Explorer. Right-click any mod for browser links and copy options.
+- **Filter, copy & Dark Mode** — Type to filter mods, toggle **Java / CHECK only**, switch between Dark and Light Mode, and copy the filtered list cleanly to your clipboard (without the inline button labels).
+- **Lightweight tray app** — Closing the window hides it to the system tray, and launching it again just brings the open window back to the front.
 
 ---
 
@@ -31,7 +33,7 @@ Built in plain C# 5 / `.NET Framework 4.8` WinForms with zero external dependenc
 
 ## Usage
 
-Run `Zomboid Mod Update Checker.exe`. On launch it automatically:
+Run `Zomboid.Mod.Update.Checker.exe` *(or `Zomboid Mod Update Checker.exe` if compiled locally)*. On launch it automatically:
 
 1. Finds your Steam library (via Steam registry keys, `libraryfolders.vdf`, and fallback to `C:\Program Files (x86)\Steam`).
 2. Opens on **Recent on Disk (Offline)** and starts a single Steam check in the background.
@@ -139,7 +141,7 @@ Get-FileHash ".\Zomboid.Mod.Update.Checker.exe" -Algorithm SHA256
 
 ## Limitations
 
-- Windows and Steam Workshop only (Project Zomboid AppID `108600`, Build 42 folder layout).
+- Windows and Steam Workshop only (Project Zomboid AppID `108600`; tuned for Build 42 folder layout — Build 41 root `mod.info` also works, though `41\` subfolders aren't parsed).
 - Monitors changes reported by Steam; does not download or manage mod updates itself.
 - Does not inspect inside `.jar`, `.class`, archive, or `.lua` files.
 - Changelog parsing relies on Steam Community's HTML layout and may return empty/redirect notices for hidden, removed, or age-gated items (use **Full Changelog** / **Mod Page (Browser)** in those cases).
