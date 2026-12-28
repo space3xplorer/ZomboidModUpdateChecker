@@ -1,4 +1,5 @@
 # Zomboid Mod Update Checker
+<img width="969" height="737" alt="Untitled" src="https://github.com/user-attachments/assets/e606f1a8-96a8-43b4-bb1b-54492d3566fc" />
 
 A lightweight, single-file Windows system tray utility for monitoring **Project Zomboid** Steam Workshop mods (built for **Build 42**; works with **Build 41** too).
 
