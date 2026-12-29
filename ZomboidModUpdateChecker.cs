@@ -15,8 +15,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Zomboid Mod Update Checker")]
 [assembly: AssemblyProduct("Zomboid Mod Update Checker")]
 [assembly: AssemblyDescription("Lightweight in-memory Project Zomboid Build 42 Workshop mod update checker")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace ZomboidModUpdateChecker
@@ -24,6 +24,18 @@ namespace ZomboidModUpdateChecker
     internal static class Program
     {
         private const string AppName = "Zomboid Mod Update Checker";
+        private static readonly string AppVersion = GetAppVersion();
+
+        private static string GetAppVersion()
+        {
+            try
+            {
+                Version v = typeof(Program).Assembly.GetName().Version;
+                if (v != null) return v.ToString(3);
+            }
+            catch (Exception) { }
+            return "0.0.0";
+        }
         private const string PzAppId = "108600";
         private const ulong OfficialZombieBuddyWorkshopId = 3619862853UL;
         private const string AcfFileName = "appworkshop_108600.acf";
@@ -42,11 +54,6 @@ namespace ZomboidModUpdateChecker
         private const string OpenFolderLinkSuffix = "  " + OpenFolderLinkText;
         private const string ModActionLinksSuffix = ChangelogLinkSuffix + OpenFolderLinkSuffix;
         private const int MaxJsonChars = 16 * 1024 * 1024;
-        private const int MaxChangelogChars = 2 * 1024 * 1024;
-        private const int MaxChangelogEntries = 10;
-        private const int MaxChangelogCacheItems = 20;
-        private const int ChangelogCacheMinutes = 10;
-        private const int ChangelogCooldownSeconds = 4;
         private const int MaxHistoryChars = 512 * 1024;
         private const string ShowEventName = @"Local\ZomboidModUpdateChecker_ShowEvent";
         private const int ASFW_ANY = -1;
@@ -134,23 +141,6 @@ namespace ZomboidModUpdateChecker
             {
                 sb.Length--;
             }
-            return sb.ToString().Trim();
-        }
-
-        private static string SanitizeMultilineText(string s, int maxLen)
-        {
-            if (string.IsNullOrEmpty(s) || maxLen <= 0) return string.Empty;
-            StringBuilder sb = new StringBuilder(Math.Min(s.Length, maxLen));
-            int blankRun = 0; bool lastWasCr = false;
-            for (int i = 0; i < s.Length && sb.Length < maxLen; i++)
-            {
-                char c = s[i];
-                if (IsBidiControl(c)) continue;
-                if (c == '\r') { if (blankRun < 2) { sb.Append("\r\n"); blankRun++; } lastWasCr = true; }
-                else if (c == '\n') { if (!lastWasCr && blankRun < 2) { sb.Append("\r\n"); blankRun++; } lastWasCr = false; }
-                else { lastWasCr = false; if (c == '\t') sb.Append("    "); else if (c < ' ' || c == (char)0x7F) sb.Append(' '); else { if (c != ' ') blankRun = 0; sb.Append(c); } }
-            }
-            if (sb.Length > 0 && char.IsHighSurrogate(sb[sb.Length - 1])) sb.Length--;
             return sb.ToString().Trim();
         }
 
@@ -322,9 +312,6 @@ namespace ZomboidModUpdateChecker
             public string DisplayName;
         }
 
-        private sealed class ChangelogEntry { public string Headline; public string Body; }
-        private sealed class ChangelogCacheItem { public ulong KnownTimeUpdated; public DateTime FetchedUtc; public string Text; }
-
         private sealed class SteamWorkshopItem
         {
             public ulong Id;
@@ -369,8 +356,7 @@ namespace ZomboidModUpdateChecker
             private Dictionary<ulong, ModEntry> _mods = new Dictionary<ulong, ModEntry>();
             private readonly Dictionary<ulong, WorkshopMeta> _metaCache = new Dictionary<ulong, WorkshopMeta>();
             private readonly Dictionary<ulong, string> _steamTitleCache = new Dictionary<ulong, string>();
-            private readonly Dictionary<ulong, ulong> _knownRemoteTimes = new Dictionary<ulong, ulong>();
-            private readonly Dictionary<ulong, ChangelogCacheItem> _changelogCache = new Dictionary<ulong, ChangelogCacheItem>();
+            private string _negotiatedTlsLabel;
 
             private string _historyText = string.Empty;
             private int _totalLogged;
@@ -383,12 +369,7 @@ namespace ZomboidModUpdateChecker
             private DateTime _lastPendingCheckUtc = DateTime.MinValue;
             private DateTime _steamBackoffUntilUtc = DateTime.MinValue;
 
-            private bool _changelogInFlight;
-            private DateTime _lastChangelogFetchUtc = DateTime.MinValue;
-            private DateTime _changelogBackoffUntilUtc = DateTime.MinValue;
-            private ulong _changelogRequestSeq;
             private ViewerForm _viewerForm;
-            private ChangelogForm _changelogForm;
             private bool _waitingForInitialBaseline;
             private volatile bool _disposed;
 
@@ -620,35 +601,27 @@ namespace ZomboidModUpdateChecker
                 return meta.DisplayName;
             }
 
+            private static void PruneInactiveKeys<T>(Dictionary<ulong, T> dict, Dictionary<ulong, ModEntry> active)
+            {
+                List<ulong> stale = null;
+                foreach (ulong id in dict.Keys)
+                {
+                    if (!active.ContainsKey(id))
+                    {
+                        if (stale == null) stale = new List<ulong>();
+                        stale.Add(id);
+                    }
+                }
+                if (stale != null)
+                {
+                    for (int i = 0; i < stale.Count; i++) dict.Remove(stale[i]);
+                }
+            }
+
             private void PruneRemovedCaches(Dictionary<ulong, ModEntry> active)
             {
-                List<ulong> staleMeta = null;
-                foreach (ulong id in _metaCache.Keys)
-                {
-                    if (!active.ContainsKey(id))
-                    {
-                        if (staleMeta == null) staleMeta = new List<ulong>();
-                        staleMeta.Add(id);
-                    }
-                }
-                if (staleMeta != null)
-                {
-                    for (int i = 0; i < staleMeta.Count; i++) _metaCache.Remove(staleMeta[i]);
-                }
-
-                List<ulong> staleTitles = null;
-                foreach (ulong id in _steamTitleCache.Keys)
-                {
-                    if (!active.ContainsKey(id))
-                    {
-                        if (staleTitles == null) staleTitles = new List<ulong>();
-                        staleTitles.Add(id);
-                    }
-                }
-                if (staleTitles != null)
-                {
-                    for (int i = 0; i < staleTitles.Count; i++) { _steamTitleCache.Remove(staleTitles[i]); _knownRemoteTimes.Remove(staleTitles[i]); _changelogCache.Remove(staleTitles[i]); }
-                }
+                PruneInactiveKeys(_metaCache, active);
+                PruneInactiveKeys(_steamTitleCache, active);
             }
 
             private static void AppendSubModLines(StringBuilder sb, WorkshopMeta meta, string indent)
@@ -856,8 +829,8 @@ namespace ZomboidModUpdateChecker
                        "    [JAVA] or [CHECK: ...], or if a new install has files worth reviewing.\r\n" +
                        "  - Includes clickable Workshop IDs, [Show Changelog], and [Open Local Folder] links.\r\n\r\n" +
                        "Other tabs:\r\n" +
-                       "  - Recent on Disk (Offline): See when installed mods last updated (even before launch).\r\n" +
-                       "  - Pending (Steam):          View Steam comparison results (click Check Steam Updates to refresh).";
+                       "  - Recent on Disk (Offline):\tSee when installed mods last updated (even before launch).\r\n" +
+                       "  - Pending (Steam):\tView Steam comparison results (click Check Steam Updates to refresh).";
             }
 
             private static bool HasModDiff(Dictionary<ulong, ModEntry> a, Dictionary<ulong, ModEntry> b)
@@ -916,19 +889,20 @@ namespace ZomboidModUpdateChecker
                 });
                 DateTime nowUtc = DateTime.UtcNow;
                 string sourceLines = _steamTitleCache.Count > 0
-                    ? ("Data source: Update times are read locally from appworkshop_108600.acf.\r\n" +
-                       "             Mod titles are fetched from Steam once per check (click \"Check Steam Updates\" to refresh).")
-                    : "Data source: Read locally from Steam's appworkshop_108600.acf (offline; Steam titles not loaded yet).";
+                    ? ("Data source:\tappworkshop_108600.acf (local update times)\r\n" +
+                       "Mod titles:\tFetched from Steam once per check (\"Check Steam Updates\" refreshes)")
+                    : ("Data source:\tappworkshop_108600.acf (local update times; offline)\r\n" +
+                       "Mod titles:\tNot loaded from Steam yet");
                 StringBuilder sb = new StringBuilder(list.Count * 160 + 512);
                 sb.Append("=== Recently Updated Mods on Disk (Newest First, ").Append(list.Count).Append(" installed) ===\r\n")
                   .Append(sourceLines).Append("\r\n")
-                  .Append("Timestamps:  When each author last updated the mod on Steam (not local download time).\r\n\r\n")
+                  .Append("Timestamps:\tWhen each author last updated on Steam (not local download time)\r\n\r\n")
                   .Append("Tag guide:\r\n")
                   .Append("  - [LUA]: Runs inside Project Zomboid's Lua sandbox.\r\n")
                   .Append("  - [JAVA] / [JAVA / ZombieBuddy] / [JAVA / FJL]: Runs compiled Java code outside the Lua sandbox (broader system access than Lua mods).\r\n")
                   .Append("  - [JAVA Framework]: Loader framework (e.g. ZombieBuddy) that enables Java mods to run.\r\n")
                   .Append("  - [CHECK: ...]: Automated file check, NOT a virus alert. Many flags are harmless (e.g. a .js/.bat\r\n")
-                  .Append("                  helper script or shared loader dependency) - click [Open Local Folder] to look.\r\n\r\n");
+                  .Append("    helper script or shared loader dependency) - click [Open Local Folder] to look.\r\n\r\n");
                 for (int i = 0; i < list.Count; i++)
                 {
                     RecentDiskMod rm = list[i];
@@ -960,7 +934,7 @@ namespace ZomboidModUpdateChecker
                        "  - Runs once on launch + manual click (0 background polling)\r\n" +
                        "  - Sequential batches of 100 IDs per request\r\n" +
                        "  - 60-second cooldown between checks\r\n" +
-                       "  - TLS mode: " + _tlsDescription;
+                       "  - TLS mode: OS Default (negotiates TLS 1.3 / 1.2 automatically)";
             }
 
             private int GetRemainingCooldownSeconds()
@@ -1032,8 +1006,8 @@ namespace ZomboidModUpdateChecker
                 _pendingProgressText = missingMetaIds.Count > 0
                     ? ("Scanning local mod metadata...\r\nProgress: 0 / " + missingMetaIds.Count + " mods")
                     : ("Checking Steam Workshop sequentially (100 IDs per batch)...\r\n" +
-                       "TLS mode: " + _tlsDescription + "\r\n" +
-                       "Progress: 0 / " + snapshot.Count + " mods");
+                       "TLS mode:\t" + FormatTlsDisplay(_negotiatedTlsLabel) + "\r\n" +
+                       "Progress:\t0 / " + snapshot.Count + " mods");
                 RefreshViewerIfOpen();
 
                 Thread worker = new Thread(delegate()
@@ -1094,6 +1068,7 @@ namespace ZomboidModUpdateChecker
 
                     Dictionary<ulong, SteamWorkshopItem> remoteItems = new Dictionary<ulong, SteamWorkshopItem>();
                     string errorMessage = null;
+                    string negotiatedTls = _negotiatedTlsLabel;
                     bool rateLimited = false;
                     int total = snapshot.Count;
 
@@ -1116,7 +1091,9 @@ namespace ZomboidModUpdateChecker
 
                         string batchErr;
                         bool batchRateLimited;
-                        List<SteamWorkshopItem> batchResult = SteamWebApi.QueryPublishedFileDetails(batchIds, out batchErr, out batchRateLimited);
+                        string batchTls;
+                        List<SteamWorkshopItem> batchResult = SteamWebApi.QueryPublishedFileDetails(batchIds, out batchErr, out batchRateLimited, out batchTls);
+                        if (!string.IsNullOrEmpty(batchTls)) negotiatedTls = batchTls;
                         if (batchErr != null)
                         {
                             errorMessage = batchErr;
@@ -1133,8 +1110,8 @@ namespace ZomboidModUpdateChecker
                         PostUiUpdate(delegate
                         {
                             _pendingProgressText = "Checking Steam Workshop sequentially (100 IDs per batch)...\r\n" +
-                                                   "TLS mode: " + _tlsDescription + "\r\n" +
-                                                   "Progress: " + done + " / " + total + " mods";
+                                                   "TLS mode:\t" + FormatTlsDisplay(negotiatedTls) + "\r\n" +
+                                                   "Progress:\t" + done + " / " + total + " mods";
                             RefreshViewerIfOpen();
                         });
                     }
@@ -1145,13 +1122,13 @@ namespace ZomboidModUpdateChecker
                     if (errorMessage != null)
                     {
                         report = "=== Steam Pending Update Check Failed ===\r\n" +
-                                 "Checked at: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
-                                 "TLS mode:   " + _tlsDescription + "\r\n\r\n" +
+                                 "Checked at:\t" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
+                                 "TLS mode:\t" + FormatTlsDisplay(negotiatedTls) + "\r\n\r\n" +
                                  "Error: " + errorMessage + "\r\n";
                     }
                     else
                     {
-                        report = BuildPendingReport(snapshot, knownMetas, remoteItems);
+                        report = BuildPendingReport(snapshot, knownMetas, remoteItems, negotiatedTls);
                     }
 
                     postedFinalState = true;
@@ -1162,13 +1139,13 @@ namespace ZomboidModUpdateChecker
                             if (_mods.ContainsKey(kvp.Key))
                             {
                                 if (!string.IsNullOrEmpty(kvp.Value.Title)) _steamTitleCache[kvp.Key] = kvp.Value.Title;
-                                if (kvp.Value.Result == 1 && kvp.Value.TimeUpdated > 0) _knownRemoteTimes[kvp.Key] = kvp.Value.TimeUpdated;
                             }
                         }
                         if (rateLimited)
                         {
                             _steamBackoffUntilUtc = DateTime.UtcNow.AddSeconds(SteamRateLimitBackoffSeconds);
                         }
+                        if (!string.IsNullOrEmpty(negotiatedTls)) _negotiatedTlsLabel = negotiatedTls;
                         _localScanInFlight = false;
                         _pendingCheckInFlight = false;
                         _pendingProgressText = null;
@@ -1186,8 +1163,8 @@ namespace ZomboidModUpdateChecker
                         _pendingCheckInFlight = false;
                         _pendingProgressText = null;
                         _cachedPendingText = "=== Steam Pending Update Check Failed ===\r\n" +
-                                             "Checked at: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
-                                             "TLS mode:   " + _tlsDescription + "\r\n\r\n" +
+                                             "Checked at:\t" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
+                                             "TLS mode:\t" + FormatTlsDisplay(_negotiatedTlsLabel) + "\r\n\r\n" +
                                              "Unexpected error: " + errText + "\r\n";
                         RefreshViewerIfOpen();
                     });
@@ -1207,9 +1184,21 @@ namespace ZomboidModUpdateChecker
                 }
             }
 
+            private string FormatTlsDisplay(string negotiatedTls)
+            {
+                if (!string.IsNullOrEmpty(negotiatedTls))
+                {
+                    return _tlsDescription.StartsWith("OS Default", StringComparison.OrdinalIgnoreCase)
+                        ? (negotiatedTls + " (OS Default / Schannel)")
+                        : (negotiatedTls + " (" + _tlsDescription + ")");
+                }
+                return _tlsDescription;
+            }
+
             private string BuildPendingReport(List<ModEntry> snapshot,
                                               Dictionary<ulong, WorkshopMeta> knownMetas,
-                                              Dictionary<ulong, SteamWorkshopItem> remoteItems)
+                                              Dictionary<ulong, SteamWorkshopItem> remoteItems,
+                                              string negotiatedTls)
             {
                 List<PendingSteamEntry> pending = new List<PendingSteamEntry>();
                 List<PendingSteamEntry> unavailable = new List<PendingSteamEntry>();
@@ -1283,9 +1272,9 @@ namespace ZomboidModUpdateChecker
                 DateTime nowUtc = DateTime.UtcNow;
                 StringBuilder sb = new StringBuilder();
                 sb.Append("=== Steam Workshop Pending Update Check ===\r\n")
-                  .Append("Checked at:  ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append("\r\n")
-                  .Append("TLS mode:    ").Append(_tlsDescription).Append("\r\n")
-                  .Append("Summary:     ").Append(pending.Count).Append(" pending update(s), ")
+                  .Append("Checked at:\t").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append("\r\n")
+                  .Append("TLS mode:\t").Append(FormatTlsDisplay(negotiatedTls)).Append("\r\n")
+                  .Append("Summary:\t").Append(pending.Count).Append(" pending update(s), ")
                   .Append(upToDateCount).Append(" up to date");
                 if (unavailable.Count > 0)
                 {
@@ -1410,10 +1399,8 @@ namespace ZomboidModUpdateChecker
                         GetRemainingCooldownSeconds,
                         OnClearHistory,
                         OnExitFromViewer,
-                        OnOpenChangelogFromUi,
                         OnOpenModFolderFromUi,
-                        OnOpenWorkshopFolderFromUi,
-                        OnThemeChangedFromUi
+                        OnOpenWorkshopFolderFromUi
                     );
                     _viewerForm.FormClosed += delegate
                     {
@@ -1477,159 +1464,6 @@ namespace ZomboidModUpdateChecker
                 PostUiUpdate(delegate { ExitThread(); });
             }
 
-            private void OnThemeChangedFromUi(bool darkMode)
-            {
-                if (_changelogForm != null && !_changelogForm.IsDisposed) _changelogForm.ApplyThemeState(darkMode);
-            }
-
-            private ulong GetBestKnownTimeUpdated(ulong wid)
-            {
-                ulong best = 0; ModEntry local; ulong remote;
-                if (_mods.TryGetValue(wid, out local) && local.TimeUpdated > best) best = local.TimeUpdated;
-                if (_knownRemoteTimes.TryGetValue(wid, out remote) && remote > best) best = remote;
-                return best;
-            }
-
-            private string GetFriendlyTitleForChangelog(ulong wid)
-            {
-                string st; WorkshopMeta meta;
-                if (_steamTitleCache.TryGetValue(wid, out st) && !string.IsNullOrEmpty(st)) return st;
-                if (_metaCache.TryGetValue(wid, out meta) && !string.IsNullOrEmpty(meta.DisplayName)) return meta.DisplayName;
-                return "Workshop #" + wid.ToString(CultureInfo.InvariantCulture);
-            }
-
-            private void EvictOldestChangelogCacheIfFull()
-            {
-                while (_changelogCache.Count >= MaxChangelogCacheItems)
-                {
-                    ulong oldestKey = 0; DateTime oldestUtc = DateTime.MaxValue; bool found = false;
-                    foreach (KeyValuePair<ulong, ChangelogCacheItem> kvp in _changelogCache)
-                    {
-                        if (!found || kvp.Value.FetchedUtc < oldestUtc) { oldestKey = kvp.Key; oldestUtc = kvp.Value.FetchedUtc; found = true; }
-                    }
-                    if (!found) break;
-                    _changelogCache.Remove(oldestKey);
-                }
-            }
-
-            private void ShowOrUpdateChangelogForm(ulong wid, string title, string content, bool isDark)
-            {
-                if (_changelogForm == null || _changelogForm.IsDisposed)
-                {
-                    _changelogForm = new ChangelogForm(_appIcon ?? SystemIcons.Information, wid, title, content, isDark);
-                    _changelogForm.FormClosed += delegate { _changelogForm = null; };
-                    _changelogForm.Show();
-                }
-                else
-                {
-                    if (_changelogForm.WindowState == FormWindowState.Minimized) _changelogForm.WindowState = FormWindowState.Normal;
-                    _changelogForm.SetContent(wid, title, content, isDark);
-                    _changelogForm.BringToFront(); _changelogForm.Activate();
-                }
-            }
-
-            private void OnOpenChangelogFromUi(ulong wid, bool darkMode)
-            {
-                if (wid == 0 || _disposed) return;
-                string title = GetFriendlyTitleForChangelog(wid);
-                ulong knownTime = GetBestKnownTimeUpdated(wid);
-                DateTime nowUtc = DateTime.UtcNow;
-                ChangelogCacheItem cached;
-                if (_changelogCache.TryGetValue(wid, out cached) &&
-                    (nowUtc - cached.FetchedUtc).TotalMinutes < ChangelogCacheMinutes &&
-                    cached.KnownTimeUpdated >= knownTime)
-                {
-                    ++_changelogRequestSeq;
-                    ShowOrUpdateChangelogForm(wid, title, cached.Text, darkMode);
-                    return;
-                }
-                if (_changelogInFlight)
-                {
-                    ShowOrUpdateChangelogForm(wid, title, "A changelog request is already in progress.\r\nPlease wait for it to finish before opening another.", darkMode);
-                    return;
-                }
-                int waitSec = 0;
-                bool inBackoff = false;
-                if (_changelogBackoffUntilUtc > nowUtc)
-                {
-                    waitSec = Math.Min(SteamRateLimitBackoffSeconds, Math.Max(1, (int)Math.Ceiling((_changelogBackoffUntilUtc - nowUtc).TotalSeconds)));
-                    inBackoff = true;
-                }
-                else if (_lastChangelogFetchUtc != DateTime.MinValue)
-                {
-                    double sinceLast = (nowUtc - _lastChangelogFetchUtc).TotalSeconds;
-                    if (sinceLast < 0) waitSec = ChangelogCooldownSeconds;
-                    else if (sinceLast < ChangelogCooldownSeconds) waitSec = Math.Min(ChangelogCooldownSeconds, Math.Max(1, (int)Math.Ceiling(ChangelogCooldownSeconds - sinceLast)));
-                }
-                if (waitSec > 0)
-                {
-                    string waitMsg = inBackoff
-                        ? ("Steam rate-limit backoff active. Please wait " + waitSec + "s before fetching another changelog\r\n(or click Full Changelog below to open it in your browser).")
-                        : ("Please wait " + waitSec + "s before fetching another changelog from Steam\r\n(this helps avoid Steam rate limits).");
-                    ShowOrUpdateChangelogForm(wid, title, waitMsg, darkMode);
-                    return;
-                }
-                _changelogInFlight = true;
-                _lastChangelogFetchUtc = nowUtc;
-                ulong reqSeq = ++_changelogRequestSeq;
-                ShowOrUpdateChangelogForm(wid, title, "Loading change notes from Steam Workshop...\r\nWorkshop ID: " + wid.ToString(CultureInfo.InvariantCulture), darkMode);
-                Thread worker = new Thread(delegate()
-                {
-                    bool postedFinal = false;
-                    try
-                    {
-                        string err;
-                        bool rateLimited;
-                        string notes = SteamChangelogFetcher.FetchLatestChangelog(wid, out err, out rateLimited);
-                        bool failed = err != null;
-                        string body = failed ? err : notes;
-                        postedFinal = true;
-                        PostUiUpdate(delegate
-                        {
-                            _changelogInFlight = false;
-                            _lastChangelogFetchUtc = DateTime.UtcNow;
-                            if (rateLimited)
-                            {
-                                _changelogBackoffUntilUtc = DateTime.UtcNow.AddSeconds(SteamRateLimitBackoffSeconds);
-                            }
-                            if (!failed)
-                            {
-                                EvictOldestChangelogCacheIfFull();
-                                ChangelogCacheItem item = new ChangelogCacheItem();
-                                item.KnownTimeUpdated = knownTime; item.FetchedUtc = DateTime.UtcNow; item.Text = body;
-                                _changelogCache[wid] = item;
-                            }
-                            if (reqSeq == _changelogRequestSeq && _changelogForm != null && !_changelogForm.IsDisposed)
-                                _changelogForm.SetContent(wid, title, body, ViewerForm.SessionDarkMode);
-                        });
-                    }
-                    catch (Exception ex)
-                    {
-                        string errText = "Failed to fetch changelog (" + SanitizeDisplayText(ex.Message, 256) + ").";
-                        postedFinal = true;
-                        PostUiUpdate(delegate
-                        {
-                            _changelogInFlight = false;
-                            _lastChangelogFetchUtc = DateTime.UtcNow;
-                            if (reqSeq == _changelogRequestSeq && _changelogForm != null && !_changelogForm.IsDisposed)
-                                _changelogForm.SetContent(wid, title, errText, ViewerForm.SessionDarkMode);
-                        });
-                    }
-                    finally
-                    {
-                        if (!postedFinal && !_disposed)
-                        {
-                            PostUiUpdate(delegate
-                            {
-                                _changelogInFlight = false;
-                                _lastChangelogFetchUtc = DateTime.UtcNow;
-                            });
-                        }
-                    }
-                });
-                worker.IsBackground = true; worker.Start();
-            }
-
             private void OnTestToast(object sender, EventArgs e)
             {
                 ShowToast(AppName, "Notifications are working. Click here to open history.", ToolTipIcon.Info);
@@ -1647,7 +1481,7 @@ namespace ZomboidModUpdateChecker
                     );
                     psi.Arguments = "\"" + dir + "\"";
                     psi.UseShellExecute = false;
-                    Process.Start(psi);
+                    using (Process proc = Process.Start(psi)) { }
                     return true;
                 }
                 catch (Exception)
@@ -1752,8 +1586,6 @@ namespace ZomboidModUpdateChecker
                     }
                     _debounceTimer.Dispose();
 
-                    ChangelogForm clForm = _changelogForm; _changelogForm = null;
-                    if (clForm != null && !clForm.IsDisposed) { clForm.Close(); if (!clForm.IsDisposed) clForm.Dispose(); }
                     // Capture into a local variable because Close() raises FormClosed, which nulls _viewerForm
                     ViewerForm viewer = _viewerForm;
                     _viewerForm = null;
@@ -1789,22 +1621,22 @@ namespace ZomboidModUpdateChecker
             private const int DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19, DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
             private const uint SWP_NOSIZE = 0x0001u, SWP_NOMOVE = 0x0002u, SWP_NOZORDER = 0x0004u, SWP_NOACTIVATE = 0x0010u, SWP_FRAMECHANGED = 0x0020u;
 
-            internal static readonly Color DarkFormBg = Color.FromArgb(30, 30, 30);
-            internal static readonly Color DarkEditorBg = Color.FromArgb(37, 37, 38);
-            internal static readonly Color DarkTextFg = Color.FromArgb(220, 220, 220);
-            internal static readonly Color DarkLinkFg = Color.FromArgb(108, 182, 255);
-            internal static readonly Color DarkChangelogLinkFg = Color.FromArgb(110, 214, 216);
-            internal static readonly Color DarkFolderLinkFg = Color.FromArgb(222, 196, 142);
-            internal static readonly Color DarkLuaFg = Color.FromArgb(122, 208, 144);
-            internal static readonly Color DarkJavaFg = Color.FromArgb(242, 184, 75);
-            internal static readonly Color DarkFrameworkFg = Color.FromArgb(198, 155, 255);
-            internal static readonly Color DarkWarnFg = Color.FromArgb(255, 123, 114);
-            internal static readonly Color DarkHeaderFg = Color.FromArgb(168, 205, 245);
-            internal static readonly Color DarkBtnBg = Color.FromArgb(45, 45, 48);
-            internal static readonly Color DarkBtnHover = Color.FromArgb(62, 62, 66);
-            internal static readonly Color DarkBtnDown = Color.FromArgb(80, 80, 85);
-            internal static readonly Color DarkBorder = Color.FromArgb(74, 74, 79);
-            internal static readonly Color DarkMutedFg = Color.FromArgb(154, 154, 154);
+            private static readonly Color DarkFormBg = Color.FromArgb(30, 30, 30);
+            private static readonly Color DarkEditorBg = Color.FromArgb(37, 37, 38);
+            private static readonly Color DarkTextFg = Color.FromArgb(220, 220, 220);
+            private static readonly Color DarkLinkFg = Color.FromArgb(108, 182, 255);
+            private static readonly Color DarkChangelogLinkFg = Color.FromArgb(110, 214, 216);
+            private static readonly Color DarkFolderLinkFg = Color.FromArgb(222, 196, 142);
+            private static readonly Color DarkLuaFg = Color.FromArgb(122, 208, 144);
+            private static readonly Color DarkJavaFg = Color.FromArgb(242, 184, 75);
+            private static readonly Color DarkFrameworkFg = Color.FromArgb(198, 155, 255);
+            private static readonly Color DarkWarnFg = Color.FromArgb(255, 123, 114);
+            private static readonly Color DarkHeaderFg = Color.FromArgb(168, 205, 245);
+            private static readonly Color DarkBtnBg = Color.FromArgb(45, 45, 48);
+            private static readonly Color DarkBtnHover = Color.FromArgb(62, 62, 66);
+            private static readonly Color DarkBtnDown = Color.FromArgb(80, 80, 85);
+            private static readonly Color DarkBorder = Color.FromArgb(74, 74, 79);
+            private static readonly Color DarkMutedFg = Color.FromArgb(154, 154, 154);
 
             private static readonly Color LightTextFg = Color.FromArgb(24, 24, 24);
             private static readonly Color LightLinkFg = Color.FromArgb(0, 102, 204);
@@ -1828,9 +1660,8 @@ namespace ZomboidModUpdateChecker
             private static readonly Color LightCheckingBg = Color.FromArgb(228, 228, 230);
             private static readonly Color LightCheckingFg = Color.FromArgb(96, 96, 100);
             private static readonly Color LightCheckingBorder = Color.FromArgb(178, 178, 182);
-            private const string DefaultHintText = "Click blue ID: Steam  \u2022  [Show Changelog]: notes  \u2022  [Open Local Folder]: Explorer  \u2022  Right-click: more";
+            private const string DefaultHintText = "ID and [Show Changelog] open in Steam (or browser if closed)  \u2022  Right-click for more";
             private static bool _sessionDarkMode = true;
-            public static bool SessionDarkMode { get { return _sessionDarkMode; } }
 
             [DllImport("dwmapi.dll")]
             private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
@@ -2050,6 +1881,10 @@ namespace ZomboidModUpdateChecker
             private readonly Button _copyBtn;
             private readonly Button _workshopBtn;
             private readonly Button _themeBtn;
+            private readonly Button _browserBtn;
+            private readonly ContextMenuStrip _browserMenu;
+            private Image _browserBtnIcon;
+            private readonly ToolTip _toolTip = new ToolTip();
             private readonly Button _clearBtn;
             private readonly Button _hideBtn;
             private readonly Button _exitBtn;
@@ -2064,28 +1899,30 @@ namespace ZomboidModUpdateChecker
             private int _lastShownCooldownSec = -1;
             private readonly Action _onClear;
             private readonly Action _onExitApp;
-            private readonly Action<ulong, bool> _onOpenChangelog;
             private readonly Func<ulong, bool> _onOpenModFolder;
             private readonly Func<bool> _onOpenWorkshopFolder;
-            private readonly Action<bool> _onThemeChanged;
             private readonly System.Windows.Forms.Timer _statusTimer;
             private string _lastRawText = string.Empty;
             private string _displayText = string.Empty;
             private ViewerTab _lastActiveTab;
             private ulong _contextMenuWid;
+            private ulong _pendingFallbackWid;
+            private bool _pendingFallbackIsChangelog;
+            private DateTime _pendingFallbackUntilUtc = DateTime.MinValue;
+            private DateTime _browserMenuClosedUtc = DateTime.MinValue;
             private bool _darkMode;
-            private bool _statusIsError;
+            private int _statusLevel;
 
             public ViewerForm(Icon appIcon, ViewerTab initialTab, string initialText, bool pendingInFlight,
                               Action<ViewerTab> onSelectTab, Action onCheckPending, Func<int> getCooldownSeconds,
                               Action onClear, Action onExitApp,
-                              Action<ulong, bool> onOpenChangelog, Func<ulong, bool> onOpenModFolder,
-                              Func<bool> onOpenWorkshopFolder, Action<bool> onThemeChanged)
+                              Func<ulong, bool> onOpenModFolder,
+                              Func<bool> onOpenWorkshopFolder)
             {
                 _onSelectTab = onSelectTab; _onCheckPending = onCheckPending; _getCooldownSeconds = getCooldownSeconds;
                 _onClear = onClear; _onExitApp = onExitApp;
-                _onOpenChangelog = onOpenChangelog; _onOpenModFolder = onOpenModFolder;
-                _onOpenWorkshopFolder = onOpenWorkshopFolder; _onThemeChanged = onThemeChanged;
+                _onOpenModFolder = onOpenModFolder;
+                _onOpenWorkshopFolder = onOpenWorkshopFolder;
                 _lastActiveTab = initialTab;
                 _pendingInFlight = pendingInFlight;
                 _darkMode = _sessionDarkMode;
@@ -2097,7 +1934,7 @@ namespace ZomboidModUpdateChecker
                     _dpiScale = g.DpiY > 96.0f ? (g.DpiY / 96.0f) : 1.0f;
                 }
 
-                Text = AppName + " - Mod Explorer";
+                Text = AppName + " v" + AppVersion + " - Mod Explorer";
                 Icon = appIcon ?? SystemIcons.Information;
                 Font = _normalFont;
                 StartPosition = FormStartPosition.CenterScreen;
@@ -2106,7 +1943,7 @@ namespace ZomboidModUpdateChecker
                 int targetW = Math.Min(ScalePx(780), Math.Max(480, (int)(wa.Width * 0.85)));
                 int targetH = Math.Min(ScalePx(560), Math.Max(320, (int)(wa.Height * 0.85)));
                 ClientSize = new Size(targetW, targetH);
-                MinimumSize = new Size(ScalePx(652), ScalePx(320));
+                MinimumSize = new Size(ScalePx(744), ScalePx(320));
 
                 _historyBtn = new Button();
                 _historyBtn.Text = "Update History";
@@ -2132,7 +1969,7 @@ namespace ZomboidModUpdateChecker
                 _cooldownTimer.Interval = 1000;
                 _cooldownTimer.Tick += delegate { SyncRecheckButtonState(); };
 
-                _openBrowserItem = new ToolStripMenuItem("Open in Default Browser", null, delegate { OpenWorkshopPage(_contextMenuWid, false); });
+                _openBrowserItem = new ToolStripMenuItem("Open in Default Browser", null, delegate { OpenWorkshopInBrowser(_contextMenuWid, false); });
                 _filterLabel = new Label(); _filterLabel.Text = "Filter:"; _filterLabel.TextAlign = ContentAlignment.MiddleLeft; _filterLabel.Anchor = AnchorStyles.Top | AnchorStyles.Left;
                 _filterFrame = new Panel(); _filterFrame.Padding = new Padding(1); _filterFrame.Anchor = AnchorStyles.Top | AnchorStyles.Left;
                 _filterBox = new TextBox(); _filterBox.BorderStyle = BorderStyle.None; _filterBox.Font = _normalFont; _filterBox.Dock = DockStyle.Fill;
@@ -2145,8 +1982,8 @@ namespace ZomboidModUpdateChecker
                 _filterCountLabel = new Label(); _filterCountLabel.TextAlign = ContentAlignment.MiddleRight; _filterCountLabel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
                 _filterTimer = new System.Windows.Forms.Timer(); _filterTimer.Interval = 150;
                 _filterTimer.Tick += delegate { _filterTimer.Stop(); RefreshDisplayedText(0); };
-                _openSteamItem = new ToolStripMenuItem("Open in Steam", null, delegate { OpenWorkshopPage(_contextMenuWid, true); });
-                _viewChangelogItem = new ToolStripMenuItem("View Changelog", null, delegate { if (_onOpenChangelog != null) _onOpenChangelog(_contextMenuWid, _darkMode); });
+                _openSteamItem = new ToolStripMenuItem("Open in Steam", null, delegate { OpenWorkshopInSteamOrConfirm(_contextMenuWid, false); });
+                _viewChangelogItem = new ToolStripMenuItem("Open Changelog in Steam", null, delegate { OpenWorkshopInSteamOrConfirm(_contextMenuWid, true); });
                 _openFolderItem = new ToolStripMenuItem("Open Local Folder", null, delegate { OpenModLocalFolder(_contextMenuWid); });
                 _copyIdItem = new ToolStripMenuItem("Copy Workshop ID", null, OnCopyIdClick);
                 _copySelItem = new ToolStripMenuItem("Copy Selected", null, OnCopySelectedClick);
@@ -2156,9 +1993,12 @@ namespace ZomboidModUpdateChecker
                 _logMenu.ShowImageMargin = false;
                 _logMenu.Font = _normalFont;
                 _logMenu.Opening += OnLogMenuOpening;
+                ToolStripMenuItem openClBrowserItem = new ToolStripMenuItem("Open Changelog in Browser", null, delegate { OpenWorkshopInBrowser(_contextMenuWid, true); });
+                openClBrowserItem.Name = "clBrowser";
                 _logMenu.Items.Add(_openSteamItem);
                 _logMenu.Items.Add(_openBrowserItem);
                 _logMenu.Items.Add(_viewChangelogItem);
+                _logMenu.Items.Add(openClBrowserItem);
                 _logMenu.Items.Add(_openFolderItem);
                 _logMenu.Items.Add(_copyIdItem);
                 _logMenu.Items.Add(new ToolStripSeparator());
@@ -2204,9 +2044,8 @@ namespace ZomboidModUpdateChecker
                 _logBox.ContextMenuStrip = _logMenu;
                 _logBox.Dock = DockStyle.Fill;
                 _logBox.HandleCreated += delegate { ApplyNativeChromeTheme(); };
-                // Change true to false if you prefer left-click to open in your default browser instead of Steam
-                _logBox.OnOpenLink = delegate(ulong wid) { OpenWorkshopPage(wid, true); };
-                _logBox.OnOpenChangelog = delegate(ulong wid) { if (_onOpenChangelog != null) _onOpenChangelog(wid, _darkMode); };
+                _logBox.OnOpenLink = delegate(ulong wid) { OpenWorkshopInSteamOrConfirm(wid, false); };
+                _logBox.OnOpenChangelog = delegate(ulong wid) { OpenWorkshopInSteamOrConfirm(wid, true); };
                 _logBox.OnOpenFolder = OpenModLocalFolder;
 
                 _editorFrame.Controls.Add(_logBox);
@@ -2224,6 +2063,33 @@ namespace ZomboidModUpdateChecker
                 _themeBtn = new Button();
                 _themeBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
                 _themeBtn.Click += OnToggleThemeClick;
+
+                _browserMenu = new ContextMenuStrip();
+                _browserMenu.ShowImageMargin = false;
+                _browserMenu.Font = _normalFont;
+                _browserMenu.Closed += delegate(object s, ToolStripDropDownClosedEventArgs ce)
+                {
+                    if (ce.CloseReason == ToolStripDropDownCloseReason.AppClicked)
+                        _browserMenuClosedUtc = DateTime.UtcNow;
+                };
+
+                _browserBtn = new Button();
+                _browserBtn.Text = "Pick Browser \u25BE";
+                _browserBtn.ImageAlign = ContentAlignment.MiddleLeft;
+                _browserBtn.TextAlign = ContentAlignment.MiddleCenter;
+                _browserBtn.TextImageRelation = TextImageRelation.ImageBeforeText;
+                _browserBtn.UseMnemonic = false;
+                _browserBtn.AutoEllipsis = true;
+                _browserBtn.Padding = new Padding(ScalePx(3), 0, ScalePx(2), 0);
+                _browserBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+                _browserBtn.Click += delegate
+                {
+                    _toolTip.Hide(_browserBtn);
+                    if ((DateTime.UtcNow - _browserMenuClosedUtc).TotalMilliseconds < 250) return;
+                    PopulateBrowserMenu();
+                    if (_browserMenu.Items.Count > 0)
+                        _browserMenu.Show(_browserBtn, new Point(0, _browserBtn.Height));
+                };
 
                 _clearBtn = new Button();
                 _clearBtn.Text = "Clear History";
@@ -2251,6 +2117,7 @@ namespace ZomboidModUpdateChecker
                 Controls.Add(_copyBtn);
                 Controls.Add(_workshopBtn);
                 Controls.Add(_themeBtn);
+                Controls.Add(_browserBtn);
                 Controls.Add(_clearBtn);
                 Controls.Add(_hideBtn);
                 Controls.Add(_exitBtn);
@@ -2259,6 +2126,7 @@ namespace ZomboidModUpdateChecker
 
                 LayoutControls();
                 ApplyTheme();
+                SyncBrowserButton();
                 UpdateState(initialTab, initialText, pendingInFlight);
 
                 HandleCreated += delegate { ApplyNativeChromeTheme(); };
@@ -2285,15 +2153,20 @@ namespace ZomboidModUpdateChecker
                 int topLine = GetFirstVisibleLine();
                 ApplyTheme();
                 RenderTextAsRtf(_displayText, topLine);
-                if (_onThemeChanged != null) _onThemeChanged(_darkMode);
                 _logBox.Focus();
             }
 
             private void ShowFeedback(string message, bool isError)
             {
+                ShowFeedbackLevel(message, isError ? 2 : 0, 2500);
+            }
+
+            private void ShowFeedbackLevel(string message, int level, int durationMs)
+            {
                 _statusTimer.Stop();
+                _statusTimer.Interval = durationMs;
                 _feedbackLabel.Text = message ?? string.Empty;
-                _statusIsError = isError;
+                _statusLevel = level;
                 ApplyHintColor(true);
                 _feedbackLabel.Visible = (_feedbackLabel.Text.Length > 0);
                 LayoutHintRow();
@@ -2308,9 +2181,12 @@ namespace ZomboidModUpdateChecker
                 _feedbackLabel.BackColor = bg;
                 if (isTemporary)
                 {
-                    _feedbackLabel.ForeColor = _statusIsError
-                        ? (_darkMode ? Color.FromArgb(240, 130, 130) : Color.FromArgb(180, 30, 30))
-                        : (_darkMode ? Color.FromArgb(120, 210, 140) : Color.FromArgb(20, 120, 40));
+                    if (_statusLevel == 2)
+                        _feedbackLabel.ForeColor = _darkMode ? Color.FromArgb(240, 130, 130) : Color.FromArgb(180, 30, 30);
+                    else if (_statusLevel == 1)
+                        _feedbackLabel.ForeColor = _darkMode ? DarkJavaFg : LightJavaFg;
+                    else
+                        _feedbackLabel.ForeColor = _darkMode ? Color.FromArgb(120, 210, 140) : Color.FromArgb(20, 120, 40);
                 }
             }
 
@@ -2326,7 +2202,7 @@ namespace ZomboidModUpdateChecker
                 if (_feedbackLabel.Visible && !string.IsNullOrEmpty(_feedbackLabel.Text))
                 {
                     int measured = TextRenderer.MeasureText(_feedbackLabel.Text, Font).Width + ScalePx(6);
-                    int maxFb = Math.Max(ScalePx(100), (totalW * 45) / 100);
+                    int maxFb = Math.Max(ScalePx(100), (totalW * 68) / 100);
                     int fbW = Math.Min(measured, maxFb);
                     int gap = ScalePx(8);
                     int hintW = Math.Max(40, totalW - fbW - gap);
@@ -2373,6 +2249,7 @@ namespace ZomboidModUpdateChecker
                     _logBox.ForeColor = DarkTextFg;
                     _themeBtn.Text = "Light Mode";
                     _logMenu.Renderer = _darkMenuRenderer;
+                    _browserMenu.Renderer = _darkMenuRenderer;
                 }
                 else
                 {
@@ -2384,6 +2261,7 @@ namespace ZomboidModUpdateChecker
                     _logBox.ForeColor = SystemColors.WindowText;
                     _themeBtn.Text = "Dark Mode";
                     _logMenu.RenderMode = ToolStripRenderMode.Professional;
+                    _browserMenu.RenderMode = ToolStripRenderMode.Professional;
                 }
 
                 _filterLabel.ForeColor = _darkMode ? DarkTextFg : SystemColors.ControlText;
@@ -2404,6 +2282,7 @@ namespace ZomboidModUpdateChecker
                 StyleButton(_copyBtn);
                 StyleButton(_workshopBtn);
                 StyleButton(_themeBtn);
+                StyleButton(_browserBtn);
                 StyleButton(_clearBtn);
                 StyleButton(_hideBtn);
                 StyleButton(_exitBtn);
@@ -2648,11 +2527,10 @@ namespace ZomboidModUpdateChecker
             private static bool IsMutedMetaLine(string t, int s, int e)
             {
                 return LineStartsWith(t, s, e, "     Updated: ") || LineStartsWith(t, s, e, "     Local: ") ||
-                       LineStartsWith(t, s, e, "Data source:") || LineStartsWith(t, s, e, "             Mod titles") ||
-                       LineStartsWith(t, s, e, "Source:") || LineStartsWith(t, s, e, "Timestamps:") ||
-                       LineStartsWith(t, s, e, "Times:") || LineStartsWith(t, s, e, "Checked at:") ||
+                       LineStartsWith(t, s, e, "Data source:") || LineStartsWith(t, s, e, "Mod titles:") ||
+                       LineStartsWith(t, s, e, "Timestamps:") || LineStartsWith(t, s, e, "Checked at:") ||
                        LineStartsWith(t, s, e, "TLS mode:") || LineStartsWith(t, s, e, "Summary:") ||
-                       LineStartsWith(t, s, e, "Tag guide:") || LineStartsWith(t, s, e, "[Cooldown:");
+                       LineStartsWith(t, s, e, "Tag guide:");
             }
             private static string BuildRtf(string text, string fontName, int fsHalfPts, bool dark, bool updatedLineOnly)
             {
@@ -2670,7 +2548,7 @@ namespace ZomboidModUpdateChecker
                 AppendRtfColorDef(sb, dark ? DarkHeaderFg : LightHeaderFg);
                 AppendRtfColorDef(sb, dark ? DarkMutedFg : LightMutedFg);
                 AppendRtfColorDef(sb, dark ? DarkFolderLinkFg : LightFolderLinkFg);
-                sb.Append(@"}\viewkind4\uc1\pard\f0\fs").Append(fsHalfPts).Append(@"\cf1 ");
+                sb.Append(@"}\viewkind4\uc1\pard\tx1440\tx2700\f0\fs").Append(fsHalfPts).Append(@"\cf1 ");
                 int len = text.Length, ls = 0;
                 while (ls < len)
                 {
@@ -2801,25 +2679,30 @@ namespace ZomboidModUpdateChecker
                 _contextMenuWid = FindWorkshopIdNearChar(_logBox.CachedLiveText, charIdx, _logBox.UpdatedLineOnly);
                 bool hasId = _contextMenuWid > 0;
 
+                string browserLabel = BrowserLauncher.GetSelectedLabel();
+                ToolStripItem clBrowserItem = _logMenu.Items["clBrowser"];
                 _openBrowserItem.Enabled = hasId;
                 _openSteamItem.Enabled = hasId;
                 _viewChangelogItem.Enabled = hasId;
+                if (clBrowserItem != null) clBrowserItem.Enabled = hasId;
                 _openFolderItem.Enabled = hasId;
                 _copyIdItem.Enabled = hasId;
                 if (hasId)
                 {
                     string idStr = _contextMenuWid.ToString(CultureInfo.InvariantCulture);
-                    _openBrowserItem.Text = "Open ID " + idStr + " in Default Browser";
+                    _openBrowserItem.Text = "Open ID " + idStr + " in " + browserLabel;
                     _openSteamItem.Text = "Open ID " + idStr + " in Steam";
-                    _viewChangelogItem.Text = "View Changelog (ID " + idStr + ")";
+                    _viewChangelogItem.Text = "Open Changelog in Steam (ID " + idStr + ")";
+                    if (clBrowserItem != null) clBrowserItem.Text = "Open Changelog in " + browserLabel + " (ID " + idStr + ")";
                     _openFolderItem.Text = "Open Local Folder (ID " + idStr + ")";
                     _copyIdItem.Text = "Copy ID " + idStr;
                 }
                 else
                 {
-                    _openBrowserItem.Text = "Open in Default Browser";
+                    _openBrowserItem.Text = "Open in " + browserLabel;
                     _openSteamItem.Text = "Open in Steam";
-                    _viewChangelogItem.Text = "View Changelog";
+                    _viewChangelogItem.Text = "Open Changelog in Steam";
+                    if (clBrowserItem != null) clBrowserItem.Text = "Open Changelog in " + browserLabel;
                     _openFolderItem.Text = "Open Local Folder";
                     _copyIdItem.Text = "Copy Workshop ID";
                 }
@@ -2881,21 +2764,109 @@ namespace ZomboidModUpdateChecker
                 return 0;
             }
 
-            private static void OpenWorkshopPage(ulong wid, bool useSteam)
+            private void PopulateBrowserMenu()
+            {
+                _browserMenu.Items.Clear();
+                List<BrowserChoice> choices = BrowserLauncher.GetChoices();
+                SyncBrowserButton();
+                string selectedExe = BrowserLauncher.SelectedExePath;
+                for (int i = 0; i < choices.Count; i++)
+                {
+                    BrowserChoice choice = choices[i];
+                    ToolStripMenuItem item = new ToolStripMenuItem(choice.Name);
+                    item.Checked = (string.IsNullOrEmpty(choice.ExePath) && string.IsNullOrEmpty(selectedExe)) ||
+                                   (!string.IsNullOrEmpty(choice.ExePath) && string.Equals(choice.ExePath, selectedExe, StringComparison.OrdinalIgnoreCase));
+                    item.Click += delegate
+                    {
+                        BrowserLauncher.Select(choice);
+                        SyncBrowserButton();
+                        ShowFeedback("Links will open in " + BrowserLauncher.GetSelectedLabel() + ".", false);
+                    };
+                    _browserMenu.Items.Add(item);
+                }
+            }
+
+            private void SyncBrowserButton()
+            {
+                if (_browserBtn == null || _browserBtn.IsDisposed) return;
+                string exe = BrowserLauncher.SelectedExePath;
+                if (!string.IsNullOrEmpty(exe) && !File.Exists(exe))
+                {
+                    BrowserLauncher.Select(null);
+                    exe = null;
+                }
+                string label = BrowserLauncher.GetSelectedCompactLabel();
+                _browserBtn.Text = label + " \u25BE";
+
+                Image nextIcon = string.IsNullOrEmpty(exe) ? null : BrowserLauncher.ExtractSmallIcon(exe, ScalePx(15));
+                Image prevIcon = _browserBtnIcon;
+                _browserBtnIcon = nextIcon;
+                _browserBtn.Image = nextIcon;
+                if (prevIcon != null) prevIcon.Dispose();
+                _toolTip.SetToolTip(_browserBtn, "Browser for links when Steam is closed or via right-click (currently: " + BrowserLauncher.GetSelectedLabel() + ").");
+            }
+
+            private static string BuildWorkshopHttpsUrl(ulong wid, bool isChangelog)
+            {
+                string idStr = wid.ToString(CultureInfo.InvariantCulture);
+                return isChangelog
+                    ? (SteamChangelogUrlPrefix + idStr)
+                    : ("https://steamcommunity.com/sharedfiles/filedetails/?id=" + idStr);
+            }
+
+            private void OpenWorkshopInBrowser(ulong wid, bool isChangelog)
             {
                 if (wid == 0) return;
-                string idStr = wid.ToString(CultureInfo.InvariantCulture);
-                string url = useSteam
-                    ? ("steam://url/CommunityFilePage/" + idStr)
-                    : ("https://steamcommunity.com/sharedfiles/filedetails/?id=" + idStr);
-                try
+                _pendingFallbackWid = 0;
+                _pendingFallbackUntilUtc = DateTime.MinValue;
+                string url = BuildWorkshopHttpsUrl(wid, isChangelog);
+                string usedName;
+                bool ok = BrowserLauncher.OpenWorkshopUrl(url, out usedName);
+                SyncBrowserButton();
+                if (ok)
+                    ShowFeedback("Opened in " + usedName + ".", false);
+                else
+                    ShowFeedback("Could not launch " + usedName + ".", true);
+            }
+
+            private void OpenWorkshopInSteamOrConfirm(ulong wid, bool isChangelog)
+            {
+                if (wid == 0) return;
+                if (BrowserLauncher.IsSteamRunning())
                 {
-                    ProcessStartInfo psi = new ProcessStartInfo();
-                    psi.FileName = url;
-                    psi.UseShellExecute = true;
-                    Process.Start(psi);
+                    _pendingFallbackWid = 0;
+                    _pendingFallbackUntilUtc = DateTime.MinValue;
+                    string idStr = wid.ToString(CultureInfo.InvariantCulture);
+                    string steamUrl = isChangelog
+                        ? ("steam://openurl/" + SteamChangelogUrlPrefix + idStr)
+                        : ("steam://url/CommunityFilePage/" + idStr);
+                    try
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo();
+                        psi.FileName = steamUrl;
+                        psi.UseShellExecute = true;
+                        using (Process proc = Process.Start(psi)) { }
+                        return;
+                    }
+                    catch (Exception)
+                    {
+                        ShowFeedback("Could not open Steam link. Try right-click -> Open in " + BrowserLauncher.GetSelectedLabel() + ".", true);
+                        return;
+                    }
                 }
-                catch (Exception) { }
+
+                DateTime now = DateTime.UtcNow;
+                if (_pendingFallbackWid == wid && _pendingFallbackIsChangelog == isChangelog && now <= _pendingFallbackUntilUtc)
+                {
+                    OpenWorkshopInBrowser(wid, isChangelog);
+                    return;
+                }
+
+                _pendingFallbackWid = wid;
+                _pendingFallbackIsChangelog = isChangelog;
+                _pendingFallbackUntilUtc = now.AddSeconds(10);
+                string label = BrowserLauncher.GetSelectedLabel();
+                ShowFeedbackLevel("Steam isn't running - click again to open in " + label + ".", 1, 8000);
             }
 
             private void OpenModLocalFolder(ulong wid)
@@ -2926,12 +2897,13 @@ namespace ZomboidModUpdateChecker
                 int w4 = ScalePx(156);
 
                 int botGap = ScalePx(6);
-                int copyBtnW = ScalePx(122);
-                int workshopBtnW = ScalePx(118);
-                int themeBtnW = ScalePx(86);
-                int clearBtnW = ScalePx(92);
-                int hideBtnW = ScalePx(88);
-                int exitBtnW = ScalePx(72);
+                int copyBtnW = ScalePx(114);
+                int workshopBtnW = ScalePx(110);
+                int themeBtnW = ScalePx(80);
+                int browserBtnW = ScalePx(112);
+                int clearBtnW = ScalePx(88);
+                int hideBtnW = ScalePx(84);
+                int exitBtnW = ScalePx(66);
                 int btnH = ScalePx(28);
 
                 int w = ClientSize.Width;
@@ -2960,7 +2932,9 @@ namespace ZomboidModUpdateChecker
                 int yBtn = h - pad - btnH;
                 _copyBtn.SetBounds(pad, yBtn, copyBtnW, btnH);
                 _workshopBtn.SetBounds(pad + copyBtnW + botGap, yBtn, workshopBtnW, btnH);
-                _themeBtn.SetBounds(pad + copyBtnW + botGap + workshopBtnW + botGap, yBtn, themeBtnW, btnH);
+                int xTheme = pad + copyBtnW + botGap + workshopBtnW + botGap;
+                _themeBtn.SetBounds(xTheme, yBtn, themeBtnW, btnH);
+                _browserBtn.SetBounds(xTheme + themeBtnW + botGap, yBtn, browserBtnW, btnH);
 
                 int xExit = w - pad - exitBtnW;
                 int xHide = xExit - botGap - hideBtnW;
@@ -2987,11 +2961,38 @@ namespace ZomboidModUpdateChecker
                 }
             }
 
+            private static string ExpandTabsForClipboard(string text)
+            {
+                if (string.IsNullOrEmpty(text) || text.IndexOf('\t') < 0) return text;
+                StringBuilder sb = new StringBuilder(text.Length + 64);
+                int col = 0;
+                for (int i = 0; i < text.Length; i++)
+                {
+                    char c = text[i];
+                    if (c == '\t')
+                    {
+                        int target = (col < 13) ? 14 : ((col < 30) ? 31 : (col + 1));
+                        int spaces = Math.Max(1, target - col);
+                        sb.Append(' ', spaces);
+                        col += spaces;
+                    }
+                    else
+                    {
+                        sb.Append(c);
+                        if (c == '\n' || c == '\r') col = 0;
+                        else col++;
+                    }
+                }
+                return sb.ToString();
+            }
+
             private void OnCopySelectedClick(object sender, EventArgs e)
             {
                 if (!string.IsNullOrEmpty(_logBox.SelectedText))
                 {
-                    string normalized = _logBox.SelectedText.Replace("\r\n", "\n").Replace("\n", "\r\n").Replace(ChangelogLinkSuffix, string.Empty).Replace(OpenFolderLinkSuffix, string.Empty);
+                    string normalized = ExpandTabsForClipboard(
+                        _logBox.SelectedText.Replace("\r\n", "\n").Replace("\n", "\r\n").Replace(ChangelogLinkSuffix, string.Empty).Replace(OpenFolderLinkSuffix, string.Empty)
+                    );
                     try
                     {
                         Clipboard.SetText(normalized);
@@ -3009,7 +3010,7 @@ namespace ZomboidModUpdateChecker
                 if (string.IsNullOrEmpty(_displayText)) { ShowFeedback("Nothing to copy.", true); return; }
                 try
                 {
-                    Clipboard.SetText(_displayText.Replace(ChangelogLinkSuffix, string.Empty).Replace(OpenFolderLinkSuffix, string.Empty));
+                    Clipboard.SetText(ExpandTabsForClipboard(_displayText.Replace(ChangelogLinkSuffix, string.Empty).Replace(OpenFolderLinkSuffix, string.Empty)));
                     bool flt = !string.IsNullOrEmpty(_filterBox.Text.Trim()) || _riskOnlyChk.Checked;
                     ShowFeedback(flt ? "Filtered list copied to clipboard." : "List copied to clipboard.", false);
                 }
@@ -3033,6 +3034,10 @@ namespace ZomboidModUpdateChecker
                     _filterTimer.Stop(); _filterTimer.Dispose();
                     _statusTimer.Stop(); _statusTimer.Dispose();
                     _logMenu.Dispose();
+                    _browserBtn.Image = null;
+                    if (_browserBtnIcon != null) { _browserBtnIcon.Dispose(); _browserBtnIcon = null; }
+                    _browserMenu.Dispose();
+                    _toolTip.Dispose();
                     _boldFont.Dispose();
                 }
                 base.Dispose(disposing);
@@ -3042,229 +3047,227 @@ namespace ZomboidModUpdateChecker
                 }
             }
         }
-        private sealed class ChangelogForm : Form
+        private sealed class BrowserChoice
         {
-            private const int DWMWA_OLD = 19, DWMWA_NEW = 20, WM_NCACTIVATE = 0x0086;
-            private const uint SWP_FLAGS = 0x0001u | 0x0002u | 0x0004u | 0x0010u | 0x0020u;
-            [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int sz);
-            [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] private static extern int SetWindowTheme(IntPtr hwnd, string app, string id);
-            [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-            [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
-            [DllImport("user32.dll")] private static extern IntPtr GetActiveWindow();
-            private readonly float _dpi; private readonly Font _font, _bold;
-            private readonly Label _title; private readonly Panel _frame; private readonly TextBox _body;
-            private readonly Button _bSteam, _bBrowser, _bFullCl, _bCopy, _bClose;
-            private ulong _wid; private bool _dark;
-
-            public ChangelogForm(Icon icon, ulong wid, string title, string text, bool dark)
-            {
-                _wid = wid; _dark = dark; _font = SystemFonts.MessageBoxFont; _bold = new Font(_font, FontStyle.Bold);
-                using (Graphics g = CreateGraphics()) _dpi = g.DpiY > 96f ? (g.DpiY / 96f) : 1f;
-                Icon = icon ?? SystemIcons.Information; Font = _font; StartPosition = FormStartPosition.CenterScreen;
-                Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-                ClientSize = new Size(Math.Min(S(640), Math.Max(420, (int)(wa.Width * 0.75))), Math.Min(S(460), Math.Max(300, (int)(wa.Height * 0.75))));
-                MinimumSize = new Size(S(560), S(260));
-                _title = new Label(); _title.Font = _bold; _title.AutoEllipsis = true; _title.TextAlign = ContentAlignment.MiddleLeft; _title.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-                _frame = new Panel(); _frame.Padding = new Padding(1); _frame.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-                _body = new TextBox(); _body.Multiline = true; _body.ReadOnly = true; _body.WordWrap = true; _body.ScrollBars = ScrollBars.Vertical; _body.BorderStyle = BorderStyle.None; _body.MaxLength = 0; _body.Font = _font; _body.Dock = DockStyle.Fill;
-                _body.HandleCreated += delegate { ApplyChrome(); }; _frame.Controls.Add(_body);
-                _bSteam = new Button(); _bSteam.Text = "Mod Page (Steam)"; _bSteam.Anchor = AnchorStyles.Bottom | AnchorStyles.Left; _bSteam.Click += delegate { OpenUrl(0); };
-                _bBrowser = new Button(); _bBrowser.Text = "Mod Page (Browser)"; _bBrowser.Anchor = AnchorStyles.Bottom | AnchorStyles.Left; _bBrowser.Click += delegate { OpenUrl(1); };
-                _bFullCl = new Button(); _bFullCl.Text = "Full Changelog"; _bFullCl.Anchor = AnchorStyles.Bottom | AnchorStyles.Left; _bFullCl.Click += delegate { OpenUrl(2); };
-                _bCopy = new Button(); _bCopy.Text = "Copy Notes"; _bCopy.Anchor = AnchorStyles.Bottom | AnchorStyles.Left; _bCopy.Click += delegate { try { if (!string.IsNullOrEmpty(_body.Text)) Clipboard.SetText(_body.Text); } catch (Exception) { } };
-                _bClose = new Button(); _bClose.Text = "Close"; _bClose.Anchor = AnchorStyles.Bottom | AnchorStyles.Right; _bClose.Click += delegate { Close(); };
-                Controls.AddRange(new Control[] { _title, _frame, _bSteam, _bBrowser, _bFullCl, _bCopy, _bClose }); CancelButton = _bClose;
-                LayoutUi(); SetContent(wid, title, text, dark);
-                HandleCreated += delegate { ApplyChrome(); }; Resize += delegate { LayoutUi(); };
-            }
-            private int S(int px) { return (int)Math.Round(px * _dpi); }
-            private void LayoutUi()
-            {
-                int p = S(10), th = S(22), bh = S(28), g = S(6), w = ClientSize.Width, h = ClientSize.Height;
-                _title.SetBounds(p, p, Math.Max(40, w - p * 2), th);
-                int top = p + th + S(6); _frame.SetBounds(p, top, Math.Max(40, w - p * 2), Math.Max(40, h - top - p * 2 - bh));
-                int y = h - p - bh, w1 = S(116), w2 = S(126), w3 = S(100), w4 = S(82), wc = S(64);
-                _bSteam.SetBounds(p, y, w1, bh);
-                _bBrowser.SetBounds(p + w1 + g, y, w2, bh);
-                _bFullCl.SetBounds(p + w1 + g + w2 + g, y, w3, bh);
-                _bCopy.SetBounds(p + w1 + g + w2 + g + w3 + g, y, w4, bh);
-                _bClose.SetBounds(w - p - wc, y, wc, bh);
-            }
-            public void SetContent(ulong wid, string title, string text, bool dark)
-            { _wid = wid; Text = "Changelog - " + title; _title.Text = title + "  (ID: " + wid.ToString(CultureInfo.InvariantCulture) + ")"; _body.Text = text ?? string.Empty; _body.Select(0, 0); _body.ScrollToCaret(); ApplyThemeState(dark); }
-            public void ApplyThemeState(bool dark)
-            {
-                _dark = dark;
-                BackColor = dark ? ViewerForm.DarkFormBg : SystemColors.Control; ForeColor = dark ? ViewerForm.DarkTextFg : SystemColors.ControlText;
-                _title.ForeColor = dark ? ViewerForm.DarkHeaderFg : Color.FromArgb(25, 75, 130); _title.BackColor = BackColor;
-                _frame.BackColor = dark ? ViewerForm.DarkBorder : SystemColors.ActiveBorder;
-                _body.BackColor = dark ? ViewerForm.DarkEditorBg : SystemColors.Window; _body.ForeColor = dark ? ViewerForm.DarkTextFg : SystemColors.WindowText;
-                Style(_bSteam); Style(_bBrowser); Style(_bFullCl); Style(_bCopy); Style(_bClose); ApplyChrome();
-            }
-            private void Style(Button b)
-            {
-                if (_dark) { b.FlatStyle = FlatStyle.Flat; b.UseVisualStyleBackColor = false; b.BackColor = ViewerForm.DarkBtnBg; b.ForeColor = ViewerForm.DarkTextFg; b.FlatAppearance.BorderColor = ViewerForm.DarkBorder; b.FlatAppearance.BorderSize = 1; b.FlatAppearance.MouseOverBackColor = ViewerForm.DarkBtnHover; b.FlatAppearance.MouseDownBackColor = ViewerForm.DarkBtnDown; }
-                else { b.FlatStyle = FlatStyle.Standard; b.UseVisualStyleBackColor = true; b.BackColor = SystemColors.Control; b.ForeColor = SystemColors.ControlText; }
-            }
-            private void ApplyChrome()
-            {
-                if (IsHandleCreated) { try { int d = _dark ? 1 : 0; if (DwmSetWindowAttribute(Handle, DWMWA_NEW, ref d, 4) != 0) DwmSetWindowAttribute(Handle, DWMWA_OLD, ref d, 4); SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, SWP_FLAGS); if (Visible) { bool act = (GetActiveWindow() == Handle); SendMessage(Handle, WM_NCACTIVATE, new IntPtr(act ? 0 : 1), IntPtr.Zero); SendMessage(Handle, WM_NCACTIVATE, new IntPtr(act ? 1 : 0), IntPtr.Zero); } } catch (Exception) { } }
-                if (_body != null && _body.IsHandleCreated) { try { SetWindowTheme(_body.Handle, _dark ? "DarkMode_Explorer" : "Explorer", null); SetWindowPos(_body.Handle, IntPtr.Zero, 0, 0, 0, 0, SWP_FLAGS); } catch (Exception) { } }
-            }
-            private void OpenUrl(int mode)
-            {
-                if (_wid == 0) return; string id = _wid.ToString(CultureInfo.InvariantCulture);
-                string url = mode == 0 ? ("steam://url/CommunityFilePage/" + id) : (mode == 1 ? ("https://steamcommunity.com/sharedfiles/filedetails/?id=" + id) : (SteamChangelogUrlPrefix + id));
-                try { ProcessStartInfo psi = new ProcessStartInfo(); psi.FileName = url; psi.UseShellExecute = true; Process.Start(psi); } catch (Exception) { }
-            }
-            protected override void Dispose(bool disposing) { if (disposing) _bold.Dispose(); base.Dispose(disposing); if (disposing && _font != null) _font.Dispose(); }
+            public string Name;
+            public string ExePath;
         }
 
-        private static class SteamChangelogFetcher
+        private static class BrowserLauncher
         {
-            public static string FetchLatestChangelog(ulong wid, out string error, out bool rateLimited)
+            private const string DefaultLabel = "Default Browser";
+            private const string AllowedWorkshopPrefix = "https://steamcommunity.com/sharedfiles/filedetails/";
+            private static string _selectedExePath;
+            private static string _selectedName = DefaultLabel;
+            public static string SelectedExePath { get { return _selectedExePath; } }
+            public static string GetSelectedLabel() { return string.IsNullOrEmpty(_selectedName) ? DefaultLabel : _selectedName; }
+            public static string GetSelectedCompactLabel()
             {
-                error = null; rateLimited = false; if (wid == 0) { error = "Invalid Workshop ID."; return null; }
-                string html = null;
+                if (string.IsNullOrEmpty(_selectedExePath) || string.IsNullOrEmpty(_selectedName)) return "Pick Browser";
+                string s = _selectedName.Trim();
+                if (string.Equals(s, DefaultLabel, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(s, "System Default Browser", StringComparison.OrdinalIgnoreCase)) return "Pick Browser";
+                string[] prefixes = new string[] { "Mozilla ", "Google ", "Microsoft " };
+                for (int i = 0; i < prefixes.Length; i++)
+                {
+                    if (s.StartsWith(prefixes[i], StringComparison.OrdinalIgnoreCase) && s.Length > prefixes[i].Length)
+                        s = s.Substring(prefixes[i].Length).Trim();
+                }
+                string[] suffixes = new string[] { " Web Browser", " Browser" };
+                for (int i = 0; i < suffixes.Length; i++)
+                {
+                    if (s.EndsWith(suffixes[i], StringComparison.OrdinalIgnoreCase) && s.Length > suffixes[i].Length)
+                        s = s.Substring(0, s.Length - suffixes[i].Length).Trim();
+                }
+                if (s.Length > 12) s = TruncateSafe(s, 11).TrimEnd() + "\u2026";
+                return s.Length > 0 ? s : "Pick Browser";
+            }
+            public static Image ExtractSmallIcon(string exePath, int sizePx)
+            {
+                if (string.IsNullOrEmpty(exePath) || sizePx <= 0) return null;
                 try
                 {
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(SteamChangelogUrlPrefix + wid.ToString(CultureInfo.InvariantCulture));
-                    req.Method = "GET"; req.UserAgent = "ZomboidModUpdateChecker/1.0"; req.AllowAutoRedirect = false;
-                    req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-                    req.Timeout = 10000; req.ReadWriteTimeout = 10000; req.Headers.Add("Cookie", "timezoneOffset=0,0");
-                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (Icon ico = Icon.ExtractAssociatedIcon(exePath))
                     {
-                        int code = (int)resp.StatusCode;
-                        if (code == 429) { rateLimited = true; error = "Steam rate limit reached (HTTP 429). Backing off for 5 minutes."; return null; }
-                        if (code == 403) { rateLimited = true; error = "Steam returned HTTP 403 (Forbidden). Backing off for 5 minutes."; return null; }
-                        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) { error = "Steam redirected this changelog (HTTP " + code + "). Item may be hidden or age-gated. Try Open in Browser."; return null; }
-                        if (resp.StatusCode != HttpStatusCode.OK) { error = "Steam returned HTTP " + code + " (" + SanitizeDisplayText(resp.StatusDescription, 127) + ")."; return null; }
-                        using (Stream rs = resp.GetResponseStream())
+                        if (ico == null) return null;
+                        Bitmap bmp = new Bitmap(sizePx, sizePx);
+                        try
                         {
-                            if (rs != null) using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                            using (Graphics g = Graphics.FromImage(bmp))
                             {
-                                StringBuilder sb = new StringBuilder(); char[] buf = new char[8192]; int n;
-                                while ((n = sr.Read(buf, 0, buf.Length)) > 0)
-                                { if (sb.Length + n > MaxChangelogChars) { error = "Changelog page exceeded 2 MB safety limit. Try Open in Browser."; return null; } sb.Append(buf, 0, n); }
-                                html = sb.ToString();
+                                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                                g.Clear(Color.Transparent);
+                                g.DrawIcon(ico, new Rectangle(0, 0, sizePx, sizePx));
                             }
+                            return bmp;
+                        }
+                        catch (Exception)
+                        {
+                            bmp.Dispose();
+                            return null;
                         }
                     }
                 }
-                catch (WebException ex)
+                catch (Exception) { return null; }
+            }
+            public static void Select(BrowserChoice choice)
+            {
+                if (choice == null || string.IsNullOrEmpty(choice.ExePath) || !File.Exists(choice.ExePath)) { _selectedExePath = null; _selectedName = DefaultLabel; return; }
+                _selectedExePath = choice.ExePath; _selectedName = string.IsNullOrEmpty(choice.Name) ? DefaultLabel : choice.Name;
+            }
+            public static bool IsSteamRunning()
+            {
+                Process[] procs = null;
+                try { procs = Process.GetProcessesByName("steam"); return procs != null && procs.Length > 0; }
+                catch (Exception) { return false; }
+                finally { if (procs != null) for (int i = 0; i < procs.Length; i++) try { procs[i].Dispose(); } catch (Exception) { } }
+            }
+            public static List<BrowserChoice> GetChoices()
+            {
+                List<BrowserChoice> list = new List<BrowserChoice>();
+                BrowserChoice def = new BrowserChoice(); def.Name = "System Default Browser"; def.ExePath = null; list.Add(def);
+                Dictionary<string, bool> seen = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                CollectFromRoot(Registry.CurrentUser, @"SOFTWARE\Clients\StartMenuInternet", list, seen);
+                CollectFromRoot(Registry.LocalMachine, @"SOFTWARE\Clients\StartMenuInternet", list, seen);
+                CollectFromRoot(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Clients\StartMenuInternet", list, seen);
+                if (!string.IsNullOrEmpty(_selectedExePath) && !seen.ContainsKey(_selectedExePath)) { _selectedExePath = null; _selectedName = DefaultLabel; }
+                return list;
+            }
+            private static void CollectFromRoot(RegistryKey root, string subPath, List<BrowserChoice> list, Dictionary<string, bool> seen)
+            {
+                try
                 {
-                    using (HttpWebResponse hr = ex.Response as HttpWebResponse)
+                    using (RegistryKey parent = root.OpenSubKey(subPath, false))
                     {
-                        if (hr != null && (int)hr.StatusCode == 429) { rateLimited = true; error = "Steam rate limit reached (HTTP 429). Backing off for 5 minutes."; }
-                        else if (hr != null && (int)hr.StatusCode == 403) { rateLimited = true; error = "Steam returned HTTP 403 (Forbidden). Backing off for 5 minutes."; }
-                        else if (hr != null) error = "Steam returned HTTP " + ((int)hr.StatusCode) + " (" + SanitizeDisplayText(hr.StatusDescription, 127) + ").";
-                        else error = "Could not reach Steam Community (" + SanitizeDisplayText(ex.Message, 256) + ").";
+                        if (parent == null) return;
+                        string[] names = parent.GetSubKeyNames();
+                        for (int i = 0; i < names.Length; i++)
+                        {
+                            try
+                            {
+                                using (RegistryKey bk = parent.OpenSubKey(names[i], false))
+                                {
+                                    if (bk == null) continue;
+                                    string dispName = SanitizeDisplayText(bk.GetValue(null) as string, 64);
+                                    if (string.IsNullOrEmpty(dispName)) dispName = SanitizeDisplayText(names[i], 64);
+                                    if (string.IsNullOrEmpty(dispName)) continue;
+                                    using (RegistryKey ck = bk.OpenSubKey(@"shell\open\command", false))
+                                    {
+                                        if (ck == null) continue;
+                                        string exe = ExtractExePath(ck.GetValue(null) as string);
+                                        if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) continue;
+                                        string fullExe = Path.GetFullPath(exe);
+                                        if (seen.ContainsKey(fullExe)) continue;
+                                        string exeFile = Path.GetFileName(fullExe);
+                                        if (string.Equals(exeFile, "iexplore.exe", StringComparison.OrdinalIgnoreCase) ||
+                                            string.Equals(names[i], "IEXPLORE.EXE", StringComparison.OrdinalIgnoreCase) ||
+                                            string.Equals(dispName, "Internet Explorer", StringComparison.OrdinalIgnoreCase)) continue;
+                                        seen[fullExe] = true;
+                                        BrowserChoice bc = new BrowserChoice(); bc.Name = dispName; bc.ExePath = fullExe; list.Add(bc);
+                                    }
+                                }
+                            }
+                            catch (Exception) { }
+                        }
                     }
-                    return null;
                 }
-                catch (Exception ex) { error = "Failed to fetch changelog (" + SanitizeDisplayText(ex.Message, 256) + ")."; return null; }
-                if (string.IsNullOrEmpty(html)) { error = "Steam returned an empty response."; return null; }
-                return ParseChangelogHtml(html);
+                catch (Exception) { }
             }
-            internal static string ParseChangelogHtml(string html)
+            private static string ExtractExePath(string rawCmd)
             {
-                List<ChangelogEntry> entries = new List<ChangelogEntry>(); int pos = 0;
-                while (entries.Count < MaxChangelogEntries && pos < html.Length)
+                if (string.IsNullOrEmpty(rawCmd)) return null;
+                string s = rawCmd.Trim(); string exe = null;
+                if (s[0] == '"') { int endQ = s.IndexOf('"', 1); if (endQ <= 1) return null; exe = s.Substring(1, endQ - 1).Trim(); }
+                else
                 {
-                    int hl = FindNextHeadlineDiv(html, pos); if (hl < 0) break;
-                    int oe = html.IndexOf('>', hl); if (oe < 0) break;
-                    int cl = FindMatchingDivClose(html, oe + 1); if (cl < 0) break;
-                    string head = SanitizeDisplayText(WebUtility.HtmlDecode(HtmlToPlainText(html.Substring(oe + 1, cl - oe - 1))), 200);
-                    int nhl = FindNextHeadlineDiv(html, cl + 6);
-                    ChangelogEntry e = new ChangelogEntry(); e.Headline = string.IsNullOrEmpty(head) ? "Update" : head;
-                    e.Body = ExtractNoteBody(html, cl + 6, nhl >= 0 ? nhl : html.Length); entries.Add(e);
-                    if (nhl < 0) break; pos = nhl;
-                }
-                if (entries.Count == 0)
-                {
-                    if (html.IndexOf("There was a problem accessing the item", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        html.IndexOf("This item has been removed", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        html.IndexOf("item does not exist", StringComparison.OrdinalIgnoreCase) >= 0)
-                        return "Steam could not display change notes (item may be private, hidden, or removed).\r\n\r\nTry Open in Browser or Open in Steam below.";
-                    return "No Steam change notes were posted for this mod yet.\r\n\r\n(Some authors list changes in the Description or Discussions tab.)";
-                }
-                StringBuilder sb = new StringBuilder();
-                sb.Append("Showing latest ").Append(entries.Count).Append(entries.Count == 1 ? " entry" : " entries").Append(" from Steam (timestamps in UTC)\r\n------------------------------------------------------------\r\n\r\n");
-                for (int i = 0; i < entries.Count; i++) sb.Append(entries[i].Headline).Append("\r\n").Append(string.IsNullOrEmpty(entries[i].Body) ? "  (No change notes posted for this update.)" : entries[i].Body).Append("\r\n\r\n");
-                return sb.ToString().TrimEnd();
-            }
-            private static int FindNextHeadlineDiv(string h, int start)
-            {
-                int pos = start;
-                while (pos < h.Length)
-                {
-                    int m = h.IndexOf("changelog headline", pos, StringComparison.OrdinalIgnoreCase); if (m < 0) return -1;
-                    int ts = h.LastIndexOf('<', m), pc = h.LastIndexOf('>', m);
-                    if (ts >= 0 && ts > pc && (m - ts) > 4 && string.Compare(h, ts, "<div", 0, 4, StringComparison.OrdinalIgnoreCase) == 0 && char.IsWhiteSpace(h[ts + 4]) && h.IndexOf("class=", ts, m - ts, StringComparison.OrdinalIgnoreCase) >= 0) return ts;
-                    pos = m + 18;
-                }
-                return -1;
-            }
-            private static int FindMatchingDivClose(string h, int start)
-            {
-                int d = 1, pos = start;
-                while (pos < h.Length)
-                {
-                    int o = h.IndexOf("<div", pos, StringComparison.OrdinalIgnoreCase), c = h.IndexOf("</div>", pos, StringComparison.OrdinalIgnoreCase);
-                    if (c < 0) return -1;
-                    if (o >= 0 && o < c) { int a = o + 4; if (a < h.Length && (h[a] == ' ' || h[a] == '>' || h[a] == '\t' || h[a] == '\r' || h[a] == '\n')) d++; pos = a; }
-                    else { d--; if (d == 0) return c; pos = c + 6; }
-                }
-                return -1;
-            }
-            private static bool HasIdAttr(string tag)
-            { int pos = 0; while (pos < tag.Length) { int i = tag.IndexOf("id=", pos, StringComparison.OrdinalIgnoreCase); if (i < 0) return false; if (i > 0 && char.IsWhiteSpace(tag[i - 1])) return true; pos = i + 3; } return false; }
-            private static string ExtractNoteBody(string h, int start, int bend)
-            {
-                int ci = h.IndexOf("commentsLink", start, bend - start, StringComparison.OrdinalIgnoreCase), se = ci >= 0 ? ci : bend, pos = start;
-                while (pos < se)
-                {
-                    int pi = h.IndexOf("<p", pos, se - pos, StringComparison.OrdinalIgnoreCase); if (pi < 0) return string.Empty;
-                    int ap = pi + 2; if (ap >= se || (h[ap] != ' ' && h[ap] != '\t' && h[ap] != '\r' && h[ap] != '\n' && h[ap] != '>')) { pos = ap; continue; }
-                    int pe = h.IndexOf('>', ap, se - ap); if (pe < 0) return string.Empty;
-                    if (HasIdAttr(h.Substring(pi, pe - pi + 1)))
+                    int search = 0;
+                    while (search < s.Length)
                     {
-                        int pc = h.IndexOf("</p>", pe + 1, se - pe - 1, StringComparison.OrdinalIgnoreCase); if (pc < 0) pc = se;
-                        return SanitizeMultilineText(WebUtility.HtmlDecode(HtmlToPlainText(h.Substring(pe + 1, pc - pe - 1))), 64 * 1024);
+                        int exeIdx = s.IndexOf(".exe", search, StringComparison.OrdinalIgnoreCase);
+                        if (exeIdx < 0) return null;
+                        int after = exeIdx + 4;
+                        if (after == s.Length || char.IsWhiteSpace(s[after])) { exe = s.Substring(0, after).Trim(); break; }
+                        search = after;
                     }
-                    pos = pe + 1;
                 }
-                return string.Empty;
+                if (string.IsNullOrEmpty(exe) || !Path.IsPathRooted(exe) || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || exe.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return null;
+                return exe;
             }
-            private static string HtmlToPlainText(string h)
+            private static bool IsSafeWorkshopUrl(string url)
             {
-                if (string.IsNullOrEmpty(h)) return string.Empty;
-                StringBuilder sb = new StringBuilder(h.Length); int i = 0;
-                while (i < h.Length)
+                if (string.IsNullOrEmpty(url) || !url.StartsWith(AllowedWorkshopPrefix, StringComparison.Ordinal)) return false;
+                for (int i = 0; i < url.Length; i++) { char c = url[i]; if (c <= ' ' || c == '"' || c == '\'' || c >= 0x7F) return false; }
+                return true;
+            }
+            public static bool OpenWorkshopUrl(string url, out string usedName)
+            {
+                usedName = GetSelectedLabel();
+                if (!IsSafeWorkshopUrl(url)) return false;
+                string exe = _selectedExePath;
+                if (!string.IsNullOrEmpty(exe) && !File.Exists(exe)) { _selectedExePath = null; _selectedName = DefaultLabel; usedName = DefaultLabel; exe = null; }
+                try
                 {
-                    if (h[i] == '<')
-                    {
-                        int gt = h.IndexOf('>', i + 1); if (gt < 0) break;
-                        string tag = h.Substring(i + 1, gt - i - 1).Trim(); bool cls = tag.Length > 0 && tag[0] == '/';
-                        string body = cls ? tag.Substring(1).TrimStart() : tag;
-                        int sp = body.IndexOfAny(new char[] { ' ', '\t', '\r', '\n', '/' });
-                        string name = (sp > 0 ? body.Substring(0, sp) : body).ToLowerInvariant();
-                        if (name == "br" || name == "p" || name == "div" || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "ul" || name == "ol") sb.Append('\n');
-                        else if (name == "li" && !cls) sb.Append("\n- ");
-                        i = gt + 1;
-                    }
-                    else { sb.Append(h[i]); i++; }
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    if (string.IsNullOrEmpty(exe)) { psi.FileName = url; psi.UseShellExecute = true; }
+                    else { psi.FileName = exe; psi.Arguments = "\"" + url + "\""; psi.UseShellExecute = false; }
+                    using (Process proc = Process.Start(psi)) { } return true;
                 }
-                return sb.ToString();
+                catch (Exception) { return false; }
             }
         }
 
         private static class SteamWebApi
         {
-            public static List<SteamWorkshopItem> QueryPublishedFileDetails(List<ulong> ids, out string error, out bool rateLimited)
+            private static string ExtractNegotiatedTlsLabel(Stream stream)
+            {
+                try
+                {
+                    const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                    Stream cur = stream;
+                    for (int hop = 0; hop < 4 && cur != null; hop++)
+                    {
+                        PropertyInfo connProp = cur.GetType().GetProperty("Connection", flags);
+                        if (connProp != null)
+                        {
+                            object conn = connProp.GetValue(cur, null);
+                            if (conn == null) return null;
+                            PropertyInfo secProp = conn.GetType().GetProperty("UsingSecureStream", flags);
+                            if (secProp == null || !(bool)secProp.GetValue(conn, null)) return null;
+                            PropertyInfo netProp = conn.GetType().GetProperty("NetworkStream", flags);
+                            if (netProp == null) return null;
+                            object tlsStream = netProp.GetValue(conn, null);
+                            if (tlsStream == null) return null;
+                            FieldInfo workerField = tlsStream.GetType().GetField("m_Worker", flags);
+                            if (workerField == null) return null;
+                            object worker = workerField.GetValue(tlsStream);
+                            if (worker == null) return null;
+                            PropertyInfo protoProp = worker.GetType().GetProperty("SslProtocol", flags);
+                            if (protoProp == null) return null;
+                            object protoVal = protoProp.GetValue(worker, null);
+                            if (protoVal == null) return null;
+                            int code = Convert.ToInt32(protoVal, CultureInfo.InvariantCulture);
+                            if (code == 12288) return "TLS 1.3";
+                            if (code == 3072) return "TLS 1.2";
+                            if (code == 768) return "TLS 1.1";
+                            if (code == 192) return "TLS 1.0";
+                            if (code == 48) return "SSL 3.0";
+                            return null;
+                        }
+                        PropertyInfo baseProp = cur.GetType().GetProperty("BaseStream", BindingFlags.Instance | BindingFlags.Public);
+                        if (baseProp == null) break;
+                        cur = baseProp.GetValue(cur, null) as Stream;
+                    }
+                }
+                catch (Exception) { }
+                return null;
+            }
+
+            public static List<SteamWorkshopItem> QueryPublishedFileDetails(List<ulong> ids, out string error, out bool rateLimited, out string negotiatedTls)
             {
                 error = null;
                 rateLimited = false;
+                negotiatedTls = null;
                 List<SteamWorkshopItem> items = new List<SteamWorkshopItem>();
                 if (ids == null || ids.Count == 0) return items;
 
@@ -3283,7 +3286,7 @@ namespace ZomboidModUpdateChecker
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(SteamDetailsUrl);
                     req.Method = "POST";
                     req.ContentType = "application/x-www-form-urlencoded";
-                    req.UserAgent = "ZomboidModUpdateChecker/1.0";
+                    req.UserAgent = "ZomboidModUpdateChecker/" + AppVersion;
                     req.AllowAutoRedirect = false;
                     req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
                     req.Timeout = 10000;
@@ -3311,6 +3314,7 @@ namespace ZomboidModUpdateChecker
                         {
                             if (respStream != null)
                             {
+                                negotiatedTls = ExtractNegotiatedTlsLabel(respStream);
                                 using (StreamReader sr = new StreamReader(respStream, Encoding.UTF8))
                                 {
                                     StringBuilder sb = new StringBuilder();
