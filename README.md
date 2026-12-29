@@ -116,7 +116,7 @@ If your library isn't detected automatically, pass one of the following as the f
 No Visual Studio or SDK required — run `build.bat`, or compile directly with the `.NET Framework 4.8` compiler built into Windows:
 
 ```bat
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /noconfig /optimize+ /debug- /warn:4 /platform:x64 /highentropyva+ /subsystemversion:6.00 /codepage:65001 /target:winexe /win32icon:app.ico /resource:app.ico,ZomboidModUpdateChecker.app.ico /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:"Zomboid Mod Update Checker.exe" ZomboidModUpdateChecker.cs
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /noconfig /optimize+ /debug- /warn:4 /warnaserror+ /platform:x64 /highentropyva+ /subsystemversion:6.00 /codepage:65001 /target:winexe /win32icon:app.ico /resource:app.ico,ZomboidModUpdateChecker.app.ico /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:"Zomboid Mod Update Checker.exe" ZomboidModUpdateChecker.cs
 ```
 
 - **No custom icon?** Remove `/win32icon:app.ico` and `/resource:app.ico,ZomboidModUpdateChecker.app.ico`; it falls back to the standard Windows information icon.
