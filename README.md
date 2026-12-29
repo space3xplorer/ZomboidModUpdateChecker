@@ -1,4 +1,5 @@
 # Zomboid Mod Update Checker
+*Workshop Update Monitor & Local Mod Explorer*
 <p>
 <img width="500" alt="programImageShowcase1" src="https://github.com/user-attachments/assets/a3ef69b5-2af6-49de-b183-074eed989ed6" />
 <img width="500" alt="programImageShowcase2" src="https://github.com/user-attachments/assets/151914ea-8dcf-45a7-9c05-2c25412ff1fa" />
