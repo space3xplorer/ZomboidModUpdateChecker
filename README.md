@@ -1,5 +1,8 @@
 # Zomboid Mod Update Checker
-<img width="969" height="737" alt="Untitled" src="https://github.com/user-attachments/assets/e606f1a8-96a8-43b4-bb1b-54492d3566fc" />
+<p>
+<img width="500" alt="programImageShowcase1" src="https://github.com/user-attachments/assets/a3ef69b5-2af6-49de-b183-074eed989ed6" />
+<img width="500" alt="programImageShowcase2" src="https://github.com/user-attachments/assets/151914ea-8dcf-45a7-9c05-2c25412ff1fa" />
+</p>
 
 A lightweight, single-file Windows system tray utility for monitoring **Project Zomboid** Steam Workshop mods (built for **Build 42**; works with **Build 41** too).
 
@@ -19,7 +22,7 @@ Built in plain C# 5 / `.NET Framework 4.8` WinForms with zero external dependenc
   - **Recent on Disk (Offline)** — Opens by default. Shows when each installed mod was last updated by its author using local Steam data (works offline).
   - **Pending (Steam)** — Checks if Steam has newer versions waiting, and lists mods that were removed or hidden from the Workshop.
 - **Build 42 & Build 41 mod checks** — Groups multi-mod packs, tags `[LUA]` vs. `[JAVA]` mods, and flags unexpected scripts or executables (including loose files sitting outside sub-mod folders). *(Reads Build 41 root `mod.info` too, though `41\` subfolders aren't parsed.)*
-- **Quick links & changelog viewer** — Click a blue Workshop ID to open it in Steam, `[Show Changelog]` to read the latest 10 patch notes, or `[Open Local Folder]` to jump straight there in Explorer. Right-click any mod for browser links and copy options.
+- **Quick links & browser fallback** — Click a blue Workshop ID or `[Show Changelog]` to open the mod page or changelog notes in Steam. If Steam isn't running, click again to open them in your selected or default browser (choose one via **Pick Browser**). Click `[Open Local Folder]` to jump straight to that mod in File Explorer, or right-click any mod for browser links and copy options.
 - **Filter, copy & Dark Mode** — Type to filter mods, toggle **Java / CHECK only**, switch between Dark and Light Mode, and copy the filtered list cleanly to your clipboard (without the inline button labels).
 - **Lightweight tray app** — Closing the window hides it to the system tray, and launching it again just brings the open window back to the front.
 
@@ -40,8 +43,11 @@ Run `Zomboid.Mod.Update.Checker.exe` *(or `Zomboid Mod Update Checker.exe` if co
 2. Opens on **Recent on Disk (Offline)** and starts a single Steam check in the background.
 3. Watches `appworkshop_108600.acf` while running in the system tray.
 
+> [!NOTE]
+> **Network Usage:** The only network usage is through Steam's public API to fetch latest update timestamps, item availability, and Workshop titles (since `mod.info` and Workshop titles can differ). Read the privacy policy below for more details.
+
 **Window & tray shortcuts:**
-- Closing the window (or pressing `Esc`) hides it to the tray; pressing `Esc` in the Changelog window closes it.
+- Closing the window (or pressing `Esc`) hides it to the tray.
 - Double-clicking the tray icon or clicking a tray notification opens **Update History**.
 - Use **Exit** in the window or tray menu to quit completely.
 
@@ -92,12 +98,13 @@ If your library isn't detected automatically, pass one of the following as the f
 
 ## Privacy, Disk & Network Policy
 
-- **Read-only local access:** Reads Steam's install path from the Windows registry (read-only), reads `libraryfolders.vdf` (capped at 4 MB), `appworkshop_108600.acf` (capped at 32 MB), and installed Workshop folders (read-only Win32 enumeration). Does **not** create config files, logs, caches, or registry entries on disk.
-- **In-memory only:** Update history (capped at 512 KB), fetched Steam titles, changelog cache, and the Dark/Light Mode toggle reset when the app exits.
+- **Read-only local access:** Does **not** create config files, logs, caches, or registry entries on disk. Only reads Steam's install path, `libraryfolders.vdf`, `appworkshop_108600.acf`, `mod.info` files, and installed Workshop folder file names/extensions (never runs, loads, or uploads mod files, and skips symlinks/junctions). Opening **Pick Browser** reads your installed browsers from Windows so you can choose one.
+- **In-memory only:** Update history, fetched Steam titles, mod tags, your selected browser, and the Dark/Light Mode toggle all reset when the app exits.
 - **Clipboard access:** Only writes to the clipboard when you explicitly click a Copy button or menu item.
+- **External links & folders:** Checks whether Steam is running to open Workshop pages and changelogs inside Steam (`steam://`), or falls back to your chosen/default browser when Steam is closed (or via right-click). Only Steam Workshop links are allowed—the app does **not** fetch or scrape those pages itself. Folder links open directly in File Explorer.
 - **Network requests (no API key required):**
-  - **Steam Web API** (`POST https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/`): Runs once on launch + manual **Check Steam Updates** only (**zero background polling**). Sequential batches of 100 IDs (250 ms delay), 60 s cooldown, 5 min backoff on HTTP 403/429, 10 s timeout, redirects disabled, 16 MB response cap.
-  - **Steam Workshop Changelog** (`GET https://steamcommunity.com/sharedfiles/filedetails/changelog/<id>`): Fetched **only** when you click `[Show Changelog]` or choose **View Changelog**. Displays up to 10 recent entries (UTC), cached in memory for 10 min (up to 20 mods), 4 s cooldown, 5 min backoff on HTTP 403/429, 10 s timeout, redirects disabled, 2 MB response cap.
+  - **Steam Web API** (`POST https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/`): Runs once on launch + manual **Check Steam Updates** only (**zero background polling**). Sends only your installed Workshop mod IDs—no account info, API key, file paths, or mod contents.
+  - Sequential batches of 100 IDs (250 ms delay), 60 s cooldown, 5 min backoff on HTTP 403/429, 10 s timeout, redirects disabled, and response size capped.
   - Uses OS default TLS (Windows Schannel) with TLS 1.2 fallback.
 
 ---
@@ -118,35 +125,12 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /noconfig /optim
 
 ---
 
-## Verification (`v1.0.0.0` Prebuilt Release)
-
-```text
-b5f7b642166a7c19ee70a384bd464f204e299e421baebb6d2644b3d3e0a54289  Zomboid.Mod.Update.Checker.exe
-```
-
-Verify a downloaded release binary:
-
-```bat
-certutil -hashfile "Zomboid.Mod.Update.Checker.exe" SHA256
-```
-
-or in PowerShell:
-
-```powershell
-Get-FileHash ".\Zomboid.Mod.Update.Checker.exe" -Algorithm SHA256
-```
-
-> *Note: This checksum verifies the `v1.0.0.0` prebuilt release `.exe` only. Compiling `ZomboidModUpdateChecker.cs` yourself with `.NET Framework` `csc.exe` embeds a fresh timestamp and module ID (MVID), so your local hash will not match.*
-
----
-
 ## Limitations
 
 - Windows and Steam Workshop only (Project Zomboid AppID `108600`; tuned for Build 42 folder layout — Build 41 root `mod.info` also works, though `41\` subfolders aren't parsed).
-- Monitors changes reported by Steam; does not download or manage mod updates itself.
+- Monitors changes reported by Steam; does not download or manage mod updates itself. It just presents what you have downloaded in a clean and easy way to check already installed mods, and see if there are any pending updates so you can know in advance what will update.
 - Does not inspect inside `.jar`, `.class`, archive, or `.lua` files.
-- Changelog parsing relies on Steam Community's HTML layout and may return empty/redirect notices for hidden, removed, or age-gated items (use **Full Changelog** / **Mod Page (Browser)** in those cases).
-- All session history, cached titles/changelogs, and theme state reset when the app exits.
+- All session history, cached titles/mod tags, selected browser, and theme state reset when the app exits.
 
 ---
 
