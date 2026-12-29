@@ -5,7 +5,7 @@
 <img width="500" alt="programImageShowcase2" src="https://github.com/user-attachments/assets/151914ea-8dcf-45a7-9c05-2c25412ff1fa" />
 </p>
 
-A lightweight, single-file Windows system tray utility for monitoring **Project Zomboid** Steam Workshop mods (built for **Build 42**; works with **Build 41** too).
+A lightweight, single-file Windows system tray utility for **monitoring and exploring** your installed **Project Zomboid** Steam Workshop mods (built for **Build 42**; works with **Build 41** too).
 
 **[Download Latest Release](https://github.com/space3xplorer/ZomboidModUpdateChecker/releases/latest)**
 
