@@ -15,8 +15,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Zomboid Mod Update Checker")]
 [assembly: AssemblyProduct("Zomboid Mod Update Checker")]
 [assembly: AssemblyDescription("Lightweight in-memory Project Zomboid Build 42 Workshop mod update checker")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace ZomboidModUpdateChecker
@@ -254,7 +254,6 @@ namespace ZomboidModUpdateChecker
         private enum ModRiskKind
         {
             None = 0,
-            Java = 1,
             JavaFjl = 2,
             JavaZombieBuddy = 3,
             JavaFramework = 4,
@@ -366,6 +365,14 @@ namespace ZomboidModUpdateChecker
             private bool _localScanInFlight;
             private string _pendingProgressText;
             private string _cachedPendingText;
+            private Dictionary<ulong, SteamWorkshopItem> _lastRemoteItems;
+            private Dictionary<ulong, bool> _lastCheckedIds;
+            private Dictionary<ulong, bool> _lastInitialPendingIds;
+            private DateTime _lastSnapshotLocal = DateTime.MinValue;
+            private DateTime _lastSnapshotUtc = DateTime.MinValue;
+            private DateTime _lastLocalPendingSyncLocal = DateTime.MinValue;
+            private string _lastPendingTls;
+            private string _lastPendingBody;
             private DateTime _lastPendingCheckUtc = DateTime.MinValue;
             private DateTime _steamBackoffUntilUtc = DateTime.MinValue;
 
@@ -618,10 +625,25 @@ namespace ZomboidModUpdateChecker
                 }
             }
 
+            private void ClearPendingSnapshot()
+            {
+                _lastRemoteItems = null;
+                _lastCheckedIds = null;
+                _lastInitialPendingIds = null;
+                _lastSnapshotLocal = DateTime.MinValue;
+                _lastSnapshotUtc = DateTime.MinValue;
+                _lastLocalPendingSyncLocal = DateTime.MinValue;
+                _lastPendingTls = null;
+                _lastPendingBody = null;
+            }
+
             private void PruneRemovedCaches(Dictionary<ulong, ModEntry> active)
             {
                 PruneInactiveKeys(_metaCache, active);
                 PruneInactiveKeys(_steamTitleCache, active);
+                if (_lastRemoteItems != null) PruneInactiveKeys(_lastRemoteItems, active);
+                if (_lastCheckedIds != null) PruneInactiveKeys(_lastCheckedIds, active);
+                if (_lastInitialPendingIds != null) PruneInactiveKeys(_lastInitialPendingIds, active);
             }
 
             private static void AppendSubModLines(StringBuilder sb, WorkshopMeta meta, string indent)
@@ -649,8 +671,9 @@ namespace ZomboidModUpdateChecker
                     _waitingForInitialBaseline = false;
                     _mods = next;
                     PruneRemovedCaches(_mods);
+                    bool pendingSynced = RebuildPendingReportFromCache(false, true);
                     UpdateTrayTooltip();
-                    if (_activeTab == ViewerTab.RecentDisk)
+                    if (_activeTab == ViewerTab.RecentDisk || (pendingSynced && _activeTab == ViewerTab.PendingSteam))
                     {
                         RefreshViewerIfOpen();
                     }
@@ -696,6 +719,12 @@ namespace ZomboidModUpdateChecker
                 _mods = next;
                 PruneRemovedCaches(_mods);
 
+                bool pendingUpdated = false;
+                if (changed.Count > 0 || countChanged)
+                {
+                    pendingUpdated = RebuildPendingReportFromCache(false, true);
+                }
+
                 if (countChanged)
                 {
                     UpdateTrayTooltip();
@@ -703,7 +732,8 @@ namespace ZomboidModUpdateChecker
 
                 if (changed.Count == 0)
                 {
-                    if (countChanged && _activeTab == ViewerTab.RecentDisk)
+                    if ((countChanged && _activeTab == ViewerTab.RecentDisk) ||
+                        (pendingUpdated && _activeTab == ViewerTab.PendingSteam))
                     {
                         RefreshViewerIfOpen();
                     }
@@ -978,23 +1008,18 @@ namespace ZomboidModUpdateChecker
 
                 if (current.Count == 0)
                 {
+                    ClearPendingSnapshot();
                     _cachedPendingText = "No installed Project Zomboid Workshop mods found in appworkshop_108600.acf.";
                     RefreshViewerIfOpen();
                     return;
                 }
 
                 List<ModEntry> snapshot = new List<ModEntry>(current.Count);
-                Dictionary<ulong, WorkshopMeta> knownMetas = new Dictionary<ulong, WorkshopMeta>(current.Count);
                 List<ulong> missingMetaIds = new List<ulong>();
                 foreach (KeyValuePair<ulong, ModEntry> kvp in current)
                 {
                     snapshot.Add(kvp.Value);
-                    WorkshopMeta cached;
-                    if (_metaCache.TryGetValue(kvp.Value.Id, out cached))
-                    {
-                        knownMetas[kvp.Value.Id] = cached;
-                    }
-                    else
+                    if (!_metaCache.ContainsKey(kvp.Value.Id))
                     {
                         missingMetaIds.Add(kvp.Value.Id);
                     }
@@ -1012,13 +1037,13 @@ namespace ZomboidModUpdateChecker
 
                 Thread worker = new Thread(delegate()
                 {
-                    RunSteamPendingWorker(snapshot, knownMetas, missingMetaIds);
+                    RunSteamPendingWorker(snapshot, missingMetaIds);
                 });
                 worker.IsBackground = true;
                 worker.Start();
             }
 
-            private void RunSteamPendingWorker(List<ModEntry> snapshot, Dictionary<ulong, WorkshopMeta> knownMetas, List<ulong> missingMetaIds)
+            private void RunSteamPendingWorker(List<ModEntry> snapshot, List<ulong> missingMetaIds)
             {
                 bool postedFinalState = false;
                 try
@@ -1032,7 +1057,6 @@ namespace ZomboidModUpdateChecker
                         if (_disposed) return;
                         ulong wid = missingMetaIds[i];
                         WorkshopMeta resolved = B42ModInfoResolver.ResolveWorkshopMeta(_contentDir, wid);
-                        knownMetas[wid] = resolved;
                         newlyResolved[wid] = resolved;
 
                         if (i + 1 == missTotal || (scanSw.ElapsedMilliseconds - lastProgressMs) >= 150)
@@ -1118,17 +1142,19 @@ namespace ZomboidModUpdateChecker
 
                     if (_disposed) return;
 
-                    string report;
+                    Dictionary<ulong, bool> checkedIds = new Dictionary<ulong, bool>(snapshot.Count);
+                    for (int i = 0; i < snapshot.Count; i++)
+                    {
+                        checkedIds[snapshot[i].Id] = true;
+                    }
+
+                    string errorReport = null;
                     if (errorMessage != null)
                     {
-                        report = "=== Steam Pending Update Check Failed ===\r\n" +
-                                 "Checked at:\t" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
-                                 "TLS mode:\t" + FormatTlsDisplay(negotiatedTls) + "\r\n\r\n" +
-                                 "Error: " + errorMessage + "\r\n";
-                    }
-                    else
-                    {
-                        report = BuildPendingReport(snapshot, knownMetas, remoteItems, negotiatedTls);
+                        errorReport = "=== Steam Pending Update Check Failed ===\r\n" +
+                                      "Checked at:\t" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
+                                      "TLS mode:\t" + FormatTlsDisplay(negotiatedTls) + "\r\n\r\n" +
+                                      "Error: " + errorMessage + "\r\n";
                     }
 
                     postedFinalState = true;
@@ -1149,7 +1175,25 @@ namespace ZomboidModUpdateChecker
                         _localScanInFlight = false;
                         _pendingCheckInFlight = false;
                         _pendingProgressText = null;
-                        _cachedPendingText = report;
+
+                        if (errorReport != null)
+                        {
+                            ClearPendingSnapshot();
+                            _cachedPendingText = errorReport;
+                        }
+                        else
+                        {
+                            _lastRemoteItems = remoteItems;
+                            _lastCheckedIds = checkedIds;
+                            _lastInitialPendingIds = null;
+                            _lastSnapshotLocal = DateTime.Now;
+                            _lastSnapshotUtc = DateTime.UtcNow;
+                            _lastLocalPendingSyncLocal = DateTime.MinValue;
+                            _lastPendingTls = negotiatedTls;
+                            PruneInactiveKeys(_lastRemoteItems, _mods);
+                            PruneInactiveKeys(_lastCheckedIds, _mods);
+                            RebuildPendingReportFromCache(true, false);
+                        }
                         RefreshViewerIfOpen();
                     });
                 }
@@ -1162,6 +1206,7 @@ namespace ZomboidModUpdateChecker
                         _localScanInFlight = false;
                         _pendingCheckInFlight = false;
                         _pendingProgressText = null;
+                        ClearPendingSnapshot();
                         _cachedPendingText = "=== Steam Pending Update Check Failed ===\r\n" +
                                              "Checked at:\t" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
                                              "TLS mode:\t" + FormatTlsDisplay(_negotiatedTlsLabel) + "\r\n\r\n" +
@@ -1195,22 +1240,45 @@ namespace ZomboidModUpdateChecker
                 return _tlsDescription;
             }
 
-            private string BuildPendingReport(List<ModEntry> snapshot,
-                                              Dictionary<ulong, WorkshopMeta> knownMetas,
-                                              Dictionary<ulong, SteamWorkshopItem> remoteItems,
-                                              string negotiatedTls)
+            private bool RebuildPendingReportFromCache(bool captureInitialPending, bool fromLocalUpdate)
             {
+                if (_lastRemoteItems == null || _lastCheckedIds == null) return false;
+
+                if (_mods.Count == 0)
+                {
+                    ClearPendingSnapshot();
+                    const string emptyMsg = "No installed Project Zomboid Workshop mods found in appworkshop_108600.acf.";
+                    if (!string.Equals(_cachedPendingText, emptyMsg, StringComparison.Ordinal))
+                    {
+                        _cachedPendingText = emptyMsg;
+                        return true;
+                    }
+                    return false;
+                }
+
                 List<PendingSteamEntry> pending = new List<PendingSteamEntry>();
                 List<PendingSteamEntry> unavailable = new List<PendingSteamEntry>();
                 int upToDateCount = 0;
+                int clearedLocallyCount = 0;
+                int uncheckedCount = 0;
 
-                for (int i = 0; i < snapshot.Count; i++)
+                foreach (KeyValuePair<ulong, ModEntry> kvp in _mods)
                 {
-                    ModEntry local = snapshot[i];
-                    WorkshopMeta localMeta = knownMetas[local.Id];
+                    ModEntry local = kvp.Value;
+                    if (!_lastCheckedIds.ContainsKey(local.Id))
+                    {
+                        uncheckedCount++;
+                        continue;
+                    }
+
+                    WorkshopMeta localMeta;
+                    if (!_metaCache.TryGetValue(local.Id, out localMeta))
+                    {
+                        localMeta = ResolveMetaCached(local.Id, false);
+                    }
 
                     SteamWorkshopItem remote;
-                    if (!remoteItems.TryGetValue(local.Id, out remote))
+                    if (!_lastRemoteItems.TryGetValue(local.Id, out remote))
                     {
                         PendingSteamEntry miss = new PendingSteamEntry();
                         miss.Id = local.Id;
@@ -1250,7 +1318,18 @@ namespace ZomboidModUpdateChecker
                     else
                     {
                         upToDateCount++;
+                        if (!captureInitialPending && _lastInitialPendingIds != null && _lastInitialPendingIds.ContainsKey(local.Id))
+                        {
+                            clearedLocallyCount++;
+                        }
                     }
+                }
+
+                if (captureInitialPending)
+                {
+                    Dictionary<ulong, bool> initPending = new Dictionary<ulong, bool>(pending.Count);
+                    for (int i = 0; i < pending.Count; i++) initPending[pending[i].Id] = true;
+                    _lastInitialPendingIds = initPending;
                 }
 
                 pending.Sort(delegate(PendingSteamEntry a, PendingSteamEntry b)
@@ -1269,53 +1348,82 @@ namespace ZomboidModUpdateChecker
                     return string.Compare(na, nb, StringComparison.OrdinalIgnoreCase);
                 });
 
-                DateTime nowUtc = DateTime.UtcNow;
-                StringBuilder sb = new StringBuilder();
-                sb.Append("=== Steam Workshop Pending Update Check ===\r\n")
-                  .Append("Checked at:\t").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append("\r\n")
-                  .Append("TLS mode:\t").Append(FormatTlsDisplay(negotiatedTls)).Append("\r\n")
-                  .Append("Summary:\t").Append(pending.Count).Append(" pending update(s), ")
-                  .Append(upToDateCount).Append(" up to date");
+                DateTime ageRefUtc = (_lastSnapshotUtc != DateTime.MinValue) ? _lastSnapshotUtc : DateTime.UtcNow;
+                StringBuilder bodySb = new StringBuilder();
+                bodySb.Append("Summary:\t").Append(pending.Count).Append(" pending update(s), ")
+                      .Append(upToDateCount).Append(" up to date");
+                if (clearedLocallyCount > 0)
+                {
+                    bodySb.Append(" (").Append(clearedLocallyCount).Append(" updated locally since check)");
+                }
                 if (unavailable.Count > 0)
                 {
-                    sb.Append(", ").Append(unavailable.Count).Append(" removed/hidden on Steam");
+                    bodySb.Append(", ").Append(unavailable.Count).Append(" removed/hidden on Steam");
                 }
-                sb.Append("\r\n\r\n");
+                if (uncheckedCount > 0)
+                {
+                    bodySb.Append(", ").Append(uncheckedCount).Append(" installed since check");
+                }
+                bodySb.Append("\r\n\r\n");
 
                 if (pending.Count == 0)
                 {
-                    sb.Append("All available Workshop mods match Steam's latest timestamps.\r\n");
+                    bodySb.Append("All available Workshop mods match Steam's latest timestamps.\r\n");
                 }
                 else
                 {
-                    sb.Append("--- Pending Updates on Steam (").Append(pending.Count).Append(") ---\r\n");
+                    bodySb.Append("--- Pending Updates on Steam (").Append(pending.Count).Append(") ---\r\n");
                     for (int i = 0; i < pending.Count; i++)
                     {
                         PendingSteamEntry p = pending[i];
                         string disp = p.TitleOverride ?? p.Meta.DisplayName;
-                        sb.Append("  ").Append(i + 1).Append(". ").Append(disp)
-                          .Append(" (ID: ").Append(p.Id).Append(")").Append(ModActionLinksSuffix).Append("\r\n")
-                          .Append("     Local: ").Append(FormatUnixLocal(p.LocalTimeUpdated))
-                          .Append("  ->  Steam: ").Append(FormatUnixLocal(p.RemoteTimeUpdated))
-                          .Append(" (").Append(FormatRelativeAge(p.RemoteTimeUpdated, nowUtc)).Append(")\r\n");
-                        AppendSubModLines(sb, p.Meta, "       - ");
+                        bodySb.Append("  ").Append(i + 1).Append(". ").Append(disp)
+                              .Append(" (ID: ").Append(p.Id).Append(")").Append(ModActionLinksSuffix).Append("\r\n")
+                              .Append("     Local: ").Append(FormatUnixLocal(p.LocalTimeUpdated))
+                              .Append("  ->  Steam: ").Append(FormatUnixLocal(p.RemoteTimeUpdated))
+                              .Append(" (").Append(FormatRelativeAge(p.RemoteTimeUpdated, ageRefUtc)).Append(")\r\n");
+                        AppendSubModLines(bodySb, p.Meta, "       - ");
                     }
                 }
 
                 if (unavailable.Count > 0)
                 {
-                    sb.Append("\r\n--- Removed / Hidden / Unavailable on Steam (").Append(unavailable.Count).Append(") ---\r\n");
+                    bodySb.Append("\r\n--- Removed / Hidden / Unavailable on Steam (").Append(unavailable.Count).Append(") ---\r\n");
                     for (int i = 0; i < unavailable.Count; i++)
                     {
                         PendingSteamEntry u = unavailable[i];
                         string disp = u.TitleOverride ?? u.Meta.DisplayName;
-                        sb.Append("  ").Append(i + 1).Append(". ").Append(disp)
-                          .Append(" (ID: ").Append(u.Id).Append(")").Append(OpenFolderLinkSuffix).Append("\r\n");
-                        AppendSubModLines(sb, u.Meta, "       - ");
+                        bodySb.Append("  ").Append(i + 1).Append(". ").Append(disp)
+                              .Append(" (ID: ").Append(u.Id).Append(")").Append(OpenFolderLinkSuffix).Append("\r\n");
+                        AppendSubModLines(bodySb, u.Meta, "       - ");
                     }
                 }
 
-                return sb.ToString();
+                string body = bodySb.ToString();
+                if (!captureInitialPending && string.Equals(body, _lastPendingBody, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                _lastPendingBody = body;
+                if (fromLocalUpdate)
+                {
+                    _lastLocalPendingSyncLocal = DateTime.Now;
+                }
+
+                StringBuilder headerSb = new StringBuilder(body.Length + 192);
+                headerSb.Append("=== Steam Workshop Pending Update Check ===\r\n")
+                        .Append("Checked at:\t").Append(_lastSnapshotLocal.ToString("yyyy-MM-dd HH:mm:ss"));
+                if (_lastLocalPendingSyncLocal != DateTime.MinValue)
+                {
+                    headerSb.Append(" (synced with local ACF at ").Append(_lastLocalPendingSyncLocal.ToString("HH:mm:ss")).Append(")");
+                }
+                headerSb.Append("\r\n")
+                        .Append("TLS mode:\t").Append(FormatTlsDisplay(_lastPendingTls)).Append("\r\n")
+                        .Append(body);
+
+                _cachedPendingText = headerSb.ToString();
+                return true;
             }
 
             private void PostUiUpdate(Action action)
@@ -2420,7 +2528,7 @@ namespace ZomboidModUpdateChecker
                 for (int i = s; i < e; i++)
                 {
                     string ln = lines[i];
-                    if (!hasRisk && (ln.IndexOf("[JAVA", StringComparison.Ordinal) >= 0 || ln.IndexOf("[LUA + JAVA", StringComparison.Ordinal) >= 0 || ln.IndexOf("[CHECK: ", StringComparison.Ordinal) >= 0 || ln.IndexOf("[WARN: ", StringComparison.Ordinal) >= 0 || ln.IndexOf("[ALERT: ", StringComparison.Ordinal) >= 0)) hasRisk = true;
+                    if (!hasRisk && (ln.IndexOf("[JAVA", StringComparison.Ordinal) >= 0 || ln.IndexOf("[LUA + JAVA", StringComparison.Ordinal) >= 0 || ln.IndexOf("[CHECK: ", StringComparison.Ordinal) >= 0 || ln.IndexOf("[ALERT: ", StringComparison.Ordinal) >= 0)) hasRisk = true;
                     if (!hasQ && ln.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) hasQ = true;
                     if (hasRisk && hasQ) return true;
                 }
@@ -2493,7 +2601,7 @@ namespace ZomboidModUpdateChecker
                 bold = false; int len = e - s;
                 if (len < 5) return 0;
                 if (len == 5 && string.Compare(t, s, "[LUA]", 0, 5, StringComparison.Ordinal) == 0) return 4;
-                if ((len >= 9 && string.Compare(t, s, "[CHECK: ", 0, 8, StringComparison.Ordinal) == 0) || (len >= 8 && string.Compare(t, s, "[WARN: ", 0, 7, StringComparison.Ordinal) == 0) || (len >= 9 && string.Compare(t, s, "[ALERT: ", 0, 8, StringComparison.Ordinal) == 0)) { bold = true; return 7; }
+                if ((len >= 9 && string.Compare(t, s, "[CHECK: ", 0, 8, StringComparison.Ordinal) == 0) || (len >= 9 && string.Compare(t, s, "[ALERT: ", 0, 8, StringComparison.Ordinal) == 0)) { bold = true; return 7; }
                 if (len == 16 && string.Compare(t, s, "[JAVA Framework]", 0, 16, StringComparison.Ordinal) == 0) { bold = true; return 6; }
                 if ((len == 6 && string.Compare(t, s, "[JAVA]", 0, 6, StringComparison.Ordinal) == 0) ||
                     (len == 12 && string.Compare(t, s, "[JAVA / FJL]", 0, 12, StringComparison.Ordinal) == 0) ||
@@ -3658,13 +3766,6 @@ namespace ZomboidModUpdateChecker
                 return null;
             }
 
-            public static byte[] ReadAllBytesSafe(string path, long maxBytes)
-            {
-                bool oversized;
-                bool readError;
-                return ReadAllBytesSafe(path, maxBytes, out oversized, out readError);
-            }
-
             public static byte[] ReadAllBytesSafe(string path, long maxBytes, out bool oversized, out bool readError)
             {
                 oversized = false;
@@ -4193,8 +4294,6 @@ namespace ZomboidModUpdateChecker
                 }
                 switch (kind)
                 {
-                    case ModRiskKind.Java:
-                        return "[JAVA]";
                     case ModRiskKind.JavaFjl:
                         return "[JAVA / FJL]";
                     case ModRiskKind.JavaZombieBuddy:
@@ -4745,7 +4844,6 @@ namespace ZomboidModUpdateChecker
                 if (info.HasJavaKeys || (info.RequiresZombieBuddy && (hasLocalBinaries || hasDeclaredJarFile))) return ModRiskKind.JavaZombieBuddy;
                 if (info.RequiresZombieBuddy) return ModRiskKind.WarnRequiresZbNoJar;
                 if (info.RequiresFjl) return hasLocalBinaries ? ModRiskKind.JavaFjl : ModRiskKind.WarnRequiresFjlNoJar;
-                if (hasLocalBinaries) return ModRiskKind.WarnUndeclaredBinary;
                 return ModRiskKind.None;
             }
 
